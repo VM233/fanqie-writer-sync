@@ -27,6 +27,8 @@ python -B -X utf8 fanqie-sync-tools/fanqie_sync.py check
 
 `plan` 只读取本地稿件。首次运行会汇总缺少同步记录的章号。为已同步旧项目迁移时，可以将 `baseline_ref` 设为已人工核对的 Git 提交。日常差异以逐章同步记录为准。`--no-write` 仅打印计划。
 
+同步和稿件检测会在读目录时记下各卷和草稿箱的实际页码。随后优先跳到记录的页，也可用当前页的章号顺序估算落点。跳页通过后台的数字页码和五页跳转控件完成，并等实际章节列表返回。遇到改序、跳号或估算失准时，会核对其余页面再判断章节是否存在。
+
 Windows 默认使用专用 Edge 目录，可把 `browser.channel` 改为已安装的 `chrome`。其他系统可安装 Playwright Chromium。登录在专用窗口扫码或完成平台提示。可在配置中显式选择 `browser.mode: "cdp"` 使用已有 Chromium 调试会话。 [Playwright 浏览器配置](https://playwright.dev/python/docs/api/class-browsertype#browser-type-launch-persistent-context)
 
 ## 同步章节

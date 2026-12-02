@@ -177,7 +177,8 @@ class RiskBrowser:
             raise sync.SyncError("新建临时稿也没有可用的检测次数，本次批量检测暂停。") from exc
 
     def open_matching_editor(self, chapter: sync.Chapter, page_type: str) -> bool:
-        candidates = [row for row in self.catalogs[page_type] if row.get("index") == chapter.number]
+        candidates = [row for row in self.catalogs[page_type]
+                      if sync.chapter_number_from_catalog(row) == chapter.number]
         if len(candidates) != 1:
             return False
         item_id = draft_item_id(candidates[0])
@@ -241,11 +242,17 @@ class RiskBrowser:
         rows = sync.writer_list_data(reply.value, "草稿箱").get("draft_list")
         if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
             raise sync.SyncError("草稿箱没有返回可验证的目录。")
+        sync.remember_draft_pages(self.config, 1, rows)
         return rows
 
     def find_temp_link(self, item_id: str) -> Any:
         sync.goto_page(self.page, sync.manage_url(self.config, "2"))
         link = self.page.locator(f'tr a[href*="/publish/{item_id}/"][href*="modifydraft"]')
+        cached = sync.cached_draft_item_page(self.config, item_id)
+        if cached and sync.goto_manage_page_number(self.page, cached) and link.count() == 1 and link.is_visible():
+            return link
+        if sync.current_manage_page_number(self.page) != 1 and not sync.goto_manage_page_number(self.page, 1):
+            raise sync.SyncError("未能回到草稿箱第一页，无法核实待回收草稿。")
         for _ in range(self.config["max_manage_pages"]):
             if link.count() == 1 and link.is_visible():
                 return link

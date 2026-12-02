@@ -250,6 +250,65 @@ class ChapterParserTests(unittest.TestCase):
             with self.assertRaisesRegex(fanqie_sync.SyncError, "达到 max_manage_pages"):
                 fanqie_sync.scan_current_volume_pages(object(), {"max_manage_pages": 1}, 67)
 
+    def test_page_estimate_uses_visible_sequence_but_skips_unsorted_drafts(self):
+        guess = fanqie_sync.estimate_chapter_page
+        self.assertEqual(guess(9, list(range(151, 136, -1)), 1, 10), 10)
+        self.assertEqual(guess(44, [1, 4, 7, 10, 13], 1, 6), 3)
+        self.assertIsNone(guess(9, [151, 122, 148], 1, 10))
+
+    def test_hidden_page_uses_native_five_page_control(self):
+        page = object()
+        jump = object()
+        controls = [(number, "", object()) for number in range(1, 6)]
+        controls += [(None, "向后 5 页", jump), (10, "", object())]
+        with mock.patch.object(fanqie_sync, "selected_manage_page_number", return_value=1), mock.patch.object(
+            fanqie_sync, "pagination_items", return_value=controls
+        ), mock.patch.object(fanqie_sync, "click_manage_page_control") as click:
+            self.assertTrue(fanqie_sync.goto_manage_page_number(page, 6))
+        click.assert_called_once_with(page, jump, 6)
+
+    def test_draft_page_index_handles_chapter_number_in_title(self):
+        config = {"max_manage_pages": 10}
+        row = {"index": -1, "title": "第9章 测试", "item_id": "123"}
+        fanqie_sync.remember_draft_pages(config, 10, [row])
+        self.assertEqual(fanqie_sync.cached_draft_item_page(config, "123"), 10)
+        found = (object(), "第9章 测试")
+        with mock.patch.object(fanqie_sync, "goto_manage_page_number", return_value=True) as jump, mock.patch.object(
+            fanqie_sync, "chapter_row_on_current_page", return_value=found
+        ), mock.patch.object(fanqie_sync, "click_next_manage_page", side_effect=AssertionError("不应逐页找已索引章节")):
+            self.assertEqual(fanqie_sync.scan_current_volume_pages(object(), config, 9, page_type="2"), found)
+        jump.assert_called_once_with(mock.ANY, 10)
+
+    def test_wrong_estimate_returns_to_unchecked_pages_without_skipping_target(self):
+        current = 1
+        found = (object(), "第9章 测试")
+        looked = []
+
+        def jump(_page, target):
+            nonlocal current
+            current = target
+            return True
+
+        def row(_page, _number):
+            looked.append(current)
+            return found if current == 3 else None
+
+        def entries(_page):
+            numbers = range(151, 136, -1) if current == 1 else [18, 3, 14]
+            return [(number, None, "") for number in numbers]
+
+        with mock.patch.object(fanqie_sync, "current_manage_page_number", side_effect=lambda _: current), mock.patch.object(
+            fanqie_sync, "goto_manage_page_number", side_effect=jump
+        ), mock.patch.object(fanqie_sync, "click_next_manage_page", side_effect=jump), mock.patch.object(
+            fanqie_sync, "chapter_row_on_current_page", side_effect=row
+        ), mock.patch.object(fanqie_sync, "indexed_chapter_rows_on_current_page", side_effect=entries), mock.patch.object(
+            fanqie_sync, "pagination_items", return_value=[(10, "", None)]
+        ):
+            self.assertEqual(
+                fanqie_sync.scan_current_volume_pages(object(), {"max_manage_pages": 10}, 9, page_type="2"), found
+            )
+        self.assertEqual(looked, [1, 10, 2, 3])
+
     def test_existing_draft_on_later_page_is_reopened(self):
         page, row, link = mock.Mock(), mock.Mock(), mock.Mock()
         page.url = "https://fanqienovel.com/main/writer/chapter-manage/1?type=2"
@@ -262,7 +321,7 @@ class ChapterParserTests(unittest.TestCase):
             fanqie_sync, "continue_latest_draft"
         ), mock.patch.object(fanqie_sync, "visible_locator", return_value=link):
             self.assertIs(fanqie_sync.open_draft_editor(page, config, chapter), page)
-        scan.assert_called_once_with(page, config, 75)
+        scan.assert_called_once_with(page, config, 75, page_type="2")
         goto.assert_called_with(page, "https://fanqienovel.com/main/writer/1/publish/2?enter_from=modifydraft")
 
     def test_accepted_local_deletion_is_not_reported_again(self):

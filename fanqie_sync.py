@@ -21,7 +21,7 @@ import sys
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 
 CONFIG_NAME = "fanqie_sync_config.json"
@@ -777,6 +777,9 @@ def continue_latest_draft(page: Any) -> bool:
 
 
 def chapter_row_on_current_page(page: Any, number: int) -> tuple[Any, str] | None:
+    entries = indexed_chapter_rows_on_current_page(page)
+    if entries:
+        return next(((row, text) for chapter, row, text in entries if chapter == number), None)
     pattern = re.compile(rf"第\s*{number}\s*章(?:\D|$)")
     rows = page.locator("tr, li, .chapter-item, [class*='chapter-item']")
     candidates: list[tuple[int, int, str]] = []
@@ -800,17 +803,21 @@ def indexed_chapter_rows_on_current_page(page: Any) -> list[tuple[int, Any, str]
     rows = page.locator("tr")
     pattern = re.compile(r"第\s*(\d+)\s*章")
     result: list[tuple[int, Any, str]] = []
-    for index in range(rows.count()):
-        row = rows.nth(index)
-        try:
-            if not row.is_visible():
-                continue
-            text = re.sub(r"\s+", " ", row.inner_text()).strip()
-            match = pattern.search(text)
-            if match:
-                result.append((int(match.group(1)), row, text))
-        except Exception:
-            continue
+    visible = rows.evaluate_all(
+        """nodes => {
+            const rows = [];
+            for (const [index, node] of nodes.entries()) {
+                if (node.getClientRects().length && getComputedStyle(node).visibility === 'visible')
+                    rows.push([index, node.innerText]);
+            }
+            return rows;
+        }"""
+    )
+    for index, content in visible:
+        text = re.sub(r"\s+", " ", content).strip()
+        match = pattern.search(text)
+        if match:
+            result.append((int(match.group(1)), rows.nth(index), text))
     return result
 
 
@@ -865,6 +872,33 @@ def forget_cached_chapter_page(
     location = config.get("_published_chapter_locations", {}).get(str(number))
     if location and location.get("volume") == volume:
         config["_published_chapter_locations"].pop(str(number), None)
+
+
+def chapter_number_from_catalog(row: dict[str, Any], label: str | None = None) -> int | None:
+    index = row.get("index")
+    title = row.get("title")
+    heading = CHAPTER_HEADING_RE.fullmatch(title.strip()) if isinstance(title, str) else None
+    declared = int(heading["number"]) if heading else None
+    if label and type(index) is int and index > 0 and declared is not None and index != declared:
+        raise SyncError(f"番茄{label}第{declared}章的标题章号和后台章号不一致。")
+    number = declared if declared is not None else index
+    return number if type(number) is int and number > 0 else None
+
+
+def remember_draft_pages(config: dict[str, Any], page_number: int, rows: Iterable[dict[str, Any]]) -> None:
+    chapter_pages = config.setdefault("_draft_chapter_pages", {})
+    item_pages = config.setdefault("_draft_item_pages", {})
+    for row in rows:
+        number = chapter_number_from_catalog(row)
+        if number is not None:
+            chapter_pages[number] = page_number
+        item_id = str(row.get("item_id", ""))
+        if re.fullmatch(r"[0-9]+", item_id):
+            item_pages[item_id] = page_number
+
+
+def cached_draft_item_page(config: dict[str, Any], item_id: str) -> int | None:
+    return config.get("_draft_item_pages", {}).get(item_id)
 
 
 def index_and_find_on_current_page(
@@ -967,42 +1001,97 @@ def scan_current_volume_pages(
     volume: str | None = None,
     use_page_cache: bool = False,
     announce_cache_hit: bool = True,
+    *,
+    page_type: str = "1",
 ) -> tuple[Any, str] | None:
-    if use_page_cache:
-        cached_page = cached_chapter_page(config, volume, number)
-        if cached_page is not None:
-            if announce_cache_hit:
-                print(
-                    f"章节页码索引命中：第{number}章位于"
-                    f"{volume or '默认分卷'}第{cached_page}页，直接跳转。"
-                )
-            if goto_manage_page_number(page, cached_page):
-                found = index_and_find_on_current_page(
-                    page, config, volume, cached_page, number
-                )
-                if found:
-                    return found
-            # 新增、删除或审核状态变化可能让页码移动；失效后从第一页重建。
-            forget_cached_chapter_page(config, volume, number)
-            goto_manage_page_number(page, 1)
+    visited: set[int] = set()
+    limit = int(config["max_manage_pages"])
 
-    for _ in range(int(config["max_manage_pages"])):
-        page_number = current_manage_page_number(page)
-        found = (
+    def look(page_number: int) -> tuple[Any, str] | None:
+        if page_number in visited:
+            return None
+        if len(visited) >= limit:
+            raise SyncError(f"扫描达到 max_manage_pages，无法确认第{number}章是否存在。")
+        visited.add(page_number)
+        return (
             index_and_find_on_current_page(
                 page, config, volume, page_number, number
             )
             if use_page_cache
             else chapter_row_on_current_page(page, number)
         )
+
+    draft_pages = config.get("_draft_chapter_pages", {})
+    cached_page = draft_pages.get(number) if page_type == "2" else (
+        cached_chapter_page(config, volume, number) if use_page_cache else None
+    )
+    if cached_page is not None:
+        if announce_cache_hit:
+            print(f"章节页码索引命中：第{number}章位于{volume or '当前列表'}第{cached_page}页，直接跳转。")
+        if goto_manage_page_number(page, cached_page):
+            found = look(cached_page)
+            if found:
+                return found
+        if page_type == "2":
+            draft_pages.pop(number, None)
+        else:
+            forget_cached_chapter_page(config, volume, number)
+
+    current = current_manage_page_number(page)
+    found = look(current)
+    if found:
+        return found
+    for _ in range(min(2, max(0, limit - len(visited)))):
+        entries = indexed_chapter_rows_on_current_page(page)
+        pages = [value for value, _, _ in pagination_items(page) if value is not None]
+        guess = estimate_chapter_page(number, [entry[0] for entry in entries], current, max(pages, default=current))
+        if guess is None or guess in visited or not goto_manage_page_number(page, guess):
+            break
+        current = guess
+        found = look(current)
         if found:
+            if page_type == "2":
+                config.setdefault("_draft_chapter_pages", {})[number] = current
             return found
-        if not click_next_manage_page(page):
+
+    # 草稿可能按更新时间排序，缺页、章号跳跃和估算失败时才回扫未核过的页。
+    if current_manage_page_number(page) != 1 and not goto_manage_page_number(page, 1):
+        raise SyncError(f"未能回到目录第一页，无法确认第{number}章是否存在。")
+    for page_number in range(1, limit + 1):
+        found = look(page_number)
+        if found:
+            if page_type == "2":
+                config.setdefault("_draft_chapter_pages", {})[number] = page_number
+            return found
+        if not click_next_manage_page(page, page_number + 1):
             return None
     raise SyncError(f"扫描达到 max_manage_pages，无法确认第{number}章是否存在。")
 
 
-def current_manage_page_number(page: Any) -> int:
+def estimate_chapter_page(number: int, visible: list[int], current: int, last: int) -> int | None:
+    if len(visible) < 2 or last <= 1:
+        return None
+    step = 1 if visible[-1] > visible[0] else -1
+    if any((right - left) * step <= 0 for left, right in zip(visible, visible[1:])):
+        return None
+    # 以实际页首和页尾的章号差估算每页跨过多少章，适应升序、倒序及跳号。
+    page_span = abs(visible[-1] - visible[0]) * len(visible)
+    offset = (number - visible[0]) * step * (len(visible) - 1) // page_span
+    candidate = min(last, max(1, current + offset))
+    return candidate if candidate != current else None
+
+
+def pagination_items(page: Any) -> list[tuple[int | None, str, Any]]:
+    controls = page.locator(".arco-pagination-item, .byte-pagination-item")
+    items = controls.evaluate_all(
+        """nodes => nodes.flatMap((node, index) => node.getClientRects().length ?
+            [[index, node.innerText.trim(), node.getAttribute('aria-label') || '']] : [])"""
+    )
+    return [(int(text) if text.isdecimal() else None, label, controls.nth(index))
+            for index, text, label in items]
+
+
+def selected_manage_page_number(page: Any) -> int | None:
     active = page.locator(
         ".arco-pagination-item-active, .byte-pagination-item-active, "
         "[aria-current='page']"
@@ -1011,61 +1100,64 @@ def current_manage_page_number(page: Any) -> int:
         text = label.strip()
         if text.isdigit():
             return int(text)
-    return 1
+    return None
+
+
+def current_manage_page_number(page: Any) -> int:
+    return selected_manage_page_number(page) or 1
 
 
 def goto_manage_page_number(page: Any, target_page: int) -> bool:
     if target_page <= 0:
         return False
-    if current_manage_page_number(page) == target_page:
-        return True
-    candidates = page.locator(
-        ".arco-pagination-item:not(.arco-pagination-item-next):not(.arco-pagination-item-previous), "
-        ".byte-pagination-item:not(.byte-pagination-item-next):not(.byte-pagination-item-previous)"
-    )
-    target = None
-    for index in range(candidates.count()):
-        item = candidates.nth(index)
-        with contextlib.suppress(Exception):
-            if item.is_visible() and item.inner_text().strip() == str(target_page):
-                target = item
-                break
-    if target is None:
-        return False
-    target.click()
-    deadline = time.time() + 6
-    while time.time() < deadline:
-        page.wait_for_timeout(200)
-        if current_manage_page_number(page) == target_page:
-            page.wait_for_timeout(500)
-            return True
-    return False
+    current = selected_manage_page_number(page)
+    if current is None:
+        return target_page == 1
+    while current != target_page:
+        controls = pagination_items(page)
+        last_page = max((number for number, _, _ in controls if number is not None), default=current)
+        options = []
+        for number, label, locator in controls:
+            if number is None:
+                jump = re.fullmatch(r"向(前|后)\s*([0-9]+)\s*页", label)
+                if jump is None:
+                    continue
+                direction = -1 if jump[1] == "前" else 1
+                number = min(last_page, max(1, current + direction * int(jump[2])))
+            if abs(number - target_page) < abs(current - target_page):
+                options.append((number, locator))
+        if not options:
+            return False
+        chosen, control = min(options, key=lambda choice: abs(choice[0] - target_page))
+        click_manage_page_control(page, control, chosen)
+        current = chosen
+    return True
 
 
-def click_next_manage_page(page: Any) -> bool:
+def next_manage_page_control(page: Any) -> Any | None:
     candidates = page.locator(
         ".arco-pagination-item-next, .byte-pagination-item-next, "
         "button[aria-label='下一页'], button[title='下一页'], li[aria-label='下一页']"
     )
     next_button = visible_locator(candidates)
     if next_button is None:
-        return False
+        return None
     disabled = next_button.get_attribute("disabled") is not None
     aria_disabled = next_button.get_attribute("aria-disabled") == "true"
     classes = next_button.get_attribute("class") or ""
     if disabled or aria_disabled or "disabled" in classes.lower():
+        return None
+    return next_button
+
+
+def click_next_manage_page(page: Any, target_page: int | None = None) -> bool:
+    control = next_manage_page_control(page)
+    if control is None:
         return False
-    active = page.locator(
-        ".arco-pagination-item-active, .byte-pagination-item-active, "
-        "[aria-current='page']"
-    )
-    previous = active.all_inner_texts()
-    next_button.click()
-    page.wait_for_timeout(1500)
-    current = active.all_inner_texts()
-    # 某些版本没有当前页标记；按钮已确认可用且点击成功时继续扫描，由最大页数兜底。
-    if previous and current and current == previous:
-        raise SyncError("章节列表点击下一页后页码没有变化。")
+    if target_page is None:
+        selected = selected_manage_page_number(page)
+        target_page = selected + 1 if selected is not None else None
+    click_manage_page_control(page, control, target_page)
     return True
 
 
@@ -1091,6 +1183,64 @@ def writer_list_data(response: Any, label: str) -> dict[str, Any]:
     return data
 
 
+def catalog_page_rows(response: Any, rows_key: str, label: str) -> tuple[list[dict[str, Any]], int]:
+    data = writer_list_data(response, label)
+    items = data.get(rows_key)
+    count = data.get("total_count")
+    if type(count) is not int or count < 0 or not isinstance(items, list) or any(
+        not isinstance(item, dict) for item in items
+    ):
+        raise SyncError(f"番茄{label}缺少可用的分页数据。")
+    return items, count
+
+
+def wait_for_catalog_rows(page: Any, rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        return
+    first = rows[0]
+    item_id = str(first.get("item_id", ""))
+    title = first.get("title")
+    if isinstance(title, str) and title.strip():
+        marker = page.get_by_text(title.strip(), exact=True)
+    else:
+        marker = None
+    if re.fullmatch(r"[0-9]+", item_id):
+        link = page.locator(
+            f"tr a[href*='/preview/'][href$='&{item_id}'], "
+            f"tr a[href*='/publish/{item_id}/']"
+        )
+        marker = link if marker is None else link.or_(marker)
+    if marker is not None:
+        marker.first.wait_for(state="visible", timeout=CATALOG_TIMEOUT_MS)
+
+
+def click_manage_page_control(page: Any, control: Any, target_page: int | None = None) -> Any:
+    address = urllib.parse.urlsplit(page.url)
+    book = re.match(r"^/main/writer/chapter-manage/([0-9]+)(?:[&/]|$)", urllib.parse.unquote(address.path))
+    page_type = urllib.parse.parse_qs(address.query).get("type", ["1"])[0]
+    if not is_writer_route(page.url) or not book or page_type not in {"1", "2"}:
+        raise SyncError("未在本书的番茄目录中，无法切换页码。")
+    path, rows_key = (DRAFT_LIST_PATH, "draft_list") if page_type == "2" else (CHAPTER_LIST_PATH, "item_list")
+    filters: dict[str, str | int] = {"book_id": book[1]}
+    if target_page is not None:
+        filters["page_index"] = target_page - 1
+    previous = selected_manage_page_number(page)
+    with page.expect_response(
+        lambda reply: is_writer_get(reply, path, **filters),
+        timeout=CATALOG_TIMEOUT_MS,
+    ) as arrived:
+        control.click(timeout=CATALOG_TIMEOUT_MS)
+    response = arrived.value
+    items, _ = catalog_page_rows(response, rows_key, "目录页")
+    wait_for_catalog_rows(page, items)
+    current = selected_manage_page_number(page)
+    if target_page is not None and current is not None and current != target_page:
+        raise SyncError(f"目录返回了第{target_page}页，但页面未切换到该页。")
+    if target_page is None and previous is not None and previous == current:
+        raise SyncError("番茄目录点击下一页后页码没有变化。")
+    return response
+
+
 def read_catalog_pages(
     page: Any,
     first_response: Any,
@@ -1098,37 +1248,46 @@ def read_catalog_pages(
     path: str,
     rows_key: str,
     label: str,
+    *,
+    on_page: Callable[[int, list[dict[str, Any]]], None] | None = None,
     **filters: str | int,
 ) -> list[dict[str, Any]]:
-    # 只读取管理页自身发出的响应。用总条数校验分页完整性，再判断某章是否缺失。
+    # 完整目录只收集一次，核对总数和身份后再留下各页索引。
     response = first_response
     rows: list[dict[str, Any]] = []
+    pages: list[list[dict[str, Any]]] = []
+    seen_ids: set[str] = set()
     total = None
     for index in range(max_pages):
-        data = writer_list_data(response, label)
-        items = data.get(rows_key)
-        count = data.get("total_count")
-        if type(count) is not int or count < 0 or not isinstance(items, list) or any(
-            not isinstance(item, dict) for item in items
-        ):
-            raise SyncError(f"番茄{label}缺少可用的分页数据。")
+        items, count = catalog_page_rows(response, rows_key, label)
         if total is not None and count != total:
             raise SyncError(f"番茄{label}在读取期间发生变化，请重新同步。")
         total = count
+        for row in items:
+            item_id = str(row.get("item_id") or "")
+            if item_id and item_id in seen_ids:
+                raise SyncError(f"番茄{label}分页出现重复章节 ID，请重新读取。")
+            if item_id:
+                seen_ids.add(item_id)
         rows.extend(items)
+        pages.append(items)
         if len(rows) == total:
+            if on_page:
+                for page_number, entries in enumerate(pages, 1):
+                    on_page(page_number, entries)
             return rows
         if len(rows) > total or not items:
             raise SyncError(f"番茄{label}分页与总条数不一致。")
         if index + 1 == max_pages:
             break
-        with page.expect_response(
-            lambda reply: is_writer_get(reply, path, page_index=index + 1, **filters),
-            timeout=CATALOG_TIMEOUT_MS,
-        ) as next_page:
-            if not click_next_manage_page(page):
-                raise SyncError(f"番茄{label}还有未读取的条目，页面无法继续翻页。")
-        response = next_page.value
+        if index == 0:
+            wait_for_catalog_rows(page, items)
+        control = next_manage_page_control(page)
+        if control is None:
+            raise SyncError(f"番茄{label}还有未读取的条目，页面无法继续翻页。")
+        response = click_manage_page_control(page, control, index + 2)
+        if not is_writer_get(response, path, page_index=index + 1, **filters):
+            raise SyncError(f"番茄{label}的下一页与当前筛选不一致。")
     raise SyncError(f"番茄{label}超过 max_manage_pages，无法确认完整目录。")
 
 
@@ -1166,10 +1325,17 @@ def read_published_catalog(page: Any, config: dict[str, Any]) -> list[dict[str, 
     first_volume_id = query.get("volume_id", [""])[0]
     if first_volume_id not in names_by_id:
         raise SyncError("章节列表与番茄分卷目录不匹配。")
-    rows = read_catalog_pages(
-        page, response, config["max_manage_pages"], CHAPTER_LIST_PATH, "item_list", "章节列表",
-        status=0, volume_id=first_volume_id,
-    )
+    def read_volume(reply: Any, volume_id: str) -> list[dict[str, Any]]:
+        def remember(page_number: int, entries: list[dict[str, Any]]) -> None:
+            numbers = [number for row in entries if (number := chapter_number_from_catalog(row)) is not None]
+            remember_chapter_pages(config, names_by_id[volume_id], page_number, numbers)
+
+        return read_catalog_pages(
+            page, reply, config["max_manage_pages"], CHAPTER_LIST_PATH, "item_list", "章节列表",
+            on_page=remember, book_id=book_id, status=0, volume_id=volume_id,
+        )
+
+    rows = read_volume(response, first_volume_id)
     for volume_id, name in names_by_id.items():
         if volume_id == first_volume_id:
             continue
@@ -1178,10 +1344,7 @@ def read_published_catalog(page: Any, config: dict[str, Any]) -> list[dict[str, 
             timeout=CATALOG_TIMEOUT_MS,
         ) as volume_reply:
             select_manage_volume(page, name)
-        rows.extend(read_catalog_pages(
-            page, volume_reply.value, config["max_manage_pages"], CHAPTER_LIST_PATH,
-            "item_list", "章节列表", status=0, volume_id=volume_id,
-        ))
+        rows.extend(read_volume(volume_reply.value, volume_id))
     return rows
 
 
@@ -1192,27 +1355,25 @@ def read_draft_catalog(page: Any, config: dict[str, Any]) -> list[dict[str, Any]
         timeout=CATALOG_TIMEOUT_MS,
     ) as drafts_reply:
         page.goto(manage_url(config, "2"), wait_until="commit", timeout=CATALOG_TIMEOUT_MS)
-    return read_catalog_pages(
+    draft_index: dict[str, Any] = {}
+    rows = read_catalog_pages(
         page, drafts_reply.value, config["max_manage_pages"], DRAFT_LIST_PATH,
         "draft_list", "草稿箱", book_id=book_id,
+        on_page=lambda page_number, entries: remember_draft_pages(draft_index, page_number, entries),
     )
+    config.update(draft_index)
+    return rows
 
 
 def index_catalog(rows: Iterable[dict[str, Any]], label: str) -> dict[int, dict[str, Any]]:
     result = {}
     for row in rows:
-        index = row.get("index")
-        title = row.get("title")
-        heading = CHAPTER_HEADING_RE.fullmatch(title.strip()) if isinstance(title, str) else None
-        declared = int(heading["number"]) if heading else None
-        number = declared if declared is not None else index
-        if type(number) is not int or number <= 0:
+        number = chapter_number_from_catalog(row, label)
+        if number is None:
             # 草稿箱可能有作者尚未填写章号的临时草稿。
             if label == "草稿箱":
                 continue
             raise SyncError(f"番茄{label}存在无法识别章号的条目。")
-        if type(index) is int and index > 0 and declared is not None and index != declared:
-            raise SyncError(f"番茄{label}第{declared}章的标题章号和后台章号不一致。")
         if number in result:
             raise SyncError(f"番茄{label}中第{number}章有多个条目，请核对目标后再同步。")
         result[number] = row
@@ -1233,7 +1394,9 @@ def find_chapter_row(
 
     # 草稿箱是全卷合并列表，没有分卷选择器；打开草稿后再核对所属卷。
     if page_type == "2":
-        found = scan_current_volume_pages(page, config, number)
+        found = scan_current_volume_pages(
+            page, config, number, announce_cache_hit=announce_cache_hits, page_type="2"
+        )
         if found:
             return found
         raise ChapterNotFound(f"草稿箱未找到第{number}章。")
@@ -1445,7 +1608,7 @@ def open_draft_editor(
     dismiss_guides(page)
 
     row = None
-    found = scan_current_volume_pages(page, config, chapter.number)
+    found = scan_current_volume_pages(page, config, chapter.number, page_type="2")
     if found:
         row = found[0]
     elif reuse_blank:
@@ -2083,8 +2246,6 @@ def command_sync(args: argparse.Namespace, config: dict[str, Any]) -> int:
         raise SyncError(f"本地缺少已记录的第{chapter_ranges(deleted)}章，请先核对删章或重编号。")
     changed = {change.number for change in changes}
     state = load_state(config)
-    config["_published_lookup_cache_enabled"] = len(changed) > 1
-
     with browser_session(config, force_headed=True) as (_, page):
         from playwright.sync_api import Error as PlaywrightError
 
