@@ -48,6 +48,22 @@ Windows 默认使用专用 Edge 目录，可把 `browser.channel` 改为已安�
 
 可选的 `install-hook --confirm-publish` 会配置 Git 提交后自动同步。适合已在本书验证过草稿、提交和 AI 声明的项目。普通接入使用命令行预览或手动同步。
 
+## 稿件风险检测
+
+`fanqie_risk_check.py` 使用同一份逐书配置和浏览器登录态，进入编辑器的「风险提示」，通过「开启检测」取得番茄的结果。直接运行会先选择全部、范围或章号。默认按章名及可提交正文的指纹判断是否需要检测，新章、内容变更、失败和中断的章节会加入待检测。输入 `R` 或传 `--recheck` 可复检所选章节。
+
+```powershell
+python -B -X utf8 fanqie-sync-tools/fanqie_risk_check.py
+python -B -X utf8 fanqie-sync-tools/fanqie_risk_check.py --all --plan
+python -B -X utf8 fanqie-sync-tools/fanqie_risk_check.py --range 12-25
+python -B -X utf8 fanqie-sync-tools/fanqie_risk_check.py --chapters 3,8,19 --recheck
+python -B -X utf8 fanqie-sync-tools/fanqie_risk_check.py --report-only
+```
+
+检测优先使用标题和正文都与本地一致的后台版本。如果后台暂无该版本，或本章检测次数已用完，程序会用仅供检测的临时草稿。每份临时稿在写入前登记，保存后从服务器回读，检测结束用书号、草稿 ID、标题及内容核对身份再回收。中断后会优先处理已登记的待回收草稿。账号级限制、无法核对的回执或临时稿身份变更会暂停本次操作。[番茄风险提示说明](https://fanqienovel.com/writer/zone/article/7553258797649625113)
+
+默认从 `.fanqie-sync/risk-check/书号/report.md` 查看当前稿件的风险类型、番茄提示片段、本地完整段落及行号。位置重复时保留候选，无法定位时保留番茄的原提示。逐章成功结果和失败原因写入同目录的 `state.json`。成功复检会替换该章的上一份结果，已消失的风险从当期报告移除。旧版本、未检测及未完成的章节在报告内列为待检测。报告随运行更新，`--report-only` 可在本地稿件有变化后重新生成。
+
 ## 本地测试
 
 ```powershell
