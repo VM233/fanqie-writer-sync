@@ -304,10 +304,21 @@ class ChapterParserTests(unittest.TestCase):
         self.assertTrue(fanqie_sync.is_intermediate_publish_dialog(text))
         self.assertFalse(fanqie_sync.is_intermediate_publish_dialog("是否删除章节？"))
 
-    def test_save_draft_returns_after_short_request_dispatch_wait(self):
-        page = mock.Mock()
+    def test_save_draft_checks_the_matching_server_response_when_emitted(self):
+        page = mock.Mock(url="https://fanqienovel.com/main/writer/1/publish/7?enter_from=newdraft")
         button = mock.Mock()
-        button.is_enabled.return_value = True
+        response = mock.Mock(url="https://fanqienovel.com/api/author/article/cover_article/v0/", ok=True)
+        response.request.method = "POST"
+        response.request.post_data_json = {"item_id": "7"}
+        response.json.return_value = {"code": 0}
+        unrelated = mock.Mock(url=response.url)
+        unrelated.request.method = "POST"
+        unrelated.request.post_data_json = {"item_id": "8"}
+        def emit_responses(**kwargs):
+            callback = page.on.call_args.args[1]
+            callback(unrelated)
+            callback(response)
+        button.click.side_effect = emit_responses
         page.locator.return_value.inner_text.return_value = ""
         chapter = fanqie_sync.Chapter(67, "测试", "正文", 0, 0, "hash")
         with mock.patch.object(
@@ -317,13 +328,14 @@ class ChapterParserTests(unittest.TestCase):
         ):
             fanqie_sync.save_draft(page, chapter)
         button.wait_for.assert_called_once_with(state="visible", timeout=10_000)
-        button.click.assert_called_once_with()
-        page.wait_for_timeout.assert_called_once_with(800)
+        button.click.assert_called_once_with(timeout=10_000)
+        response.json.assert_called_once_with()
+        unrelated.json.assert_not_called()
+        page.remove_listener.assert_called_once_with(*page.on.call_args.args)
 
     def test_save_draft_still_rejects_an_explicit_failure(self):
-        page = mock.Mock()
+        page = mock.Mock(url="https://fanqienovel.com/main/writer/1/publish/7?enter_from=modifydraft")
         button = mock.Mock()
-        button.is_enabled.return_value = True
         page.locator.return_value.inner_text.return_value = "保存失败"
         chapter = fanqie_sync.Chapter(67, "测试", "正文", 0, 0, "hash")
         with mock.patch.object(
@@ -333,10 +345,9 @@ class ChapterParserTests(unittest.TestCase):
         ), self.assertRaisesRegex(fanqie_sync.SyncError, "草稿保存失败"):
             fanqie_sync.save_draft(page, chapter)
 
-    def test_new_draft_waits_for_active_autosave_before_leaving_editor(self):
-        page = mock.Mock()
+    def test_new_draft_explicitly_saves_after_an_active_autosave(self):
+        page = mock.Mock(url="https://fanqienovel.com/main/writer/1/publish/7?enter_from=newdraft")
         button = mock.Mock()
-        button.is_enabled.return_value = False
         page.locator.return_value.inner_text.return_value = ""
         chapter = fanqie_sync.Chapter(75, "测试", "正文", 0, 0, "hash")
         with mock.patch.object(
@@ -347,8 +358,8 @@ class ChapterParserTests(unittest.TestCase):
             fanqie_sync, "wait_for_draft_save_idle", return_value=True
         ) as wait_idle:
             fanqie_sync.save_draft(page, chapter)
-        button.click.assert_not_called()
-        wait_idle.assert_called_once_with(page)
+        button.click.assert_called_once_with(timeout=10_000)
+        self.assertEqual(wait_idle.call_args_list, [mock.call(page), mock.call(page)])
 
     def test_new_draft_navigation_must_reach_a_real_newdraft_editor(self):
         page = mock.Mock()
@@ -385,7 +396,7 @@ class ChapterParserTests(unittest.TestCase):
             side_effect=AssertionError("有当前草稿ID时不应退出到列表查找"),
         ), mock.patch("builtins.print") as print_line:
             row_text = fanqie_sync.verify_draft_exact(page, {}, chapter)
-        goto.assert_called_once_with(page, page.url)
+        goto.assert_called_once_with(page, page.url.replace("enter_from=newdraft", "enter_from=modifydraft"))
         verify_editor.assert_called_once_with(page, {}, chapter, "草稿")
         print_line.assert_called_once_with("正在从服务器原地回读第75章草稿。")
         self.assertEqual(

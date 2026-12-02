@@ -25,7 +25,7 @@ python -B -X utf8 fanqie-sync-tools/fanqie_sync.py login
 python -B -X utf8 fanqie-sync-tools/fanqie_sync.py check
 ```
 
-`plan` 只读取本地稿件。首次运行会列出待核对章节。为已同步旧项目迁移时，可以将 `baseline_ref` 设为已人工核对的 Git 提交。日常差异以逐章同步记录为准。`--no-write` 仅打印计划。
+`plan` 只读取本地稿件。首次运行会汇总缺少同步记录的章号。为已同步旧项目迁移时，可以将 `baseline_ref` 设为已人工核对的 Git 提交。日常差异以逐章同步记录为准。`--no-write` 仅打印计划。
 
 Windows 默认使用专用 Edge 目录，可把 `browser.channel` 改为已安装的 `chrome`。其他系统可安装 Playwright Chromium。登录在专用窗口扫码或完成平台提示。可在配置中显式选择 `browser.mode: "cdp"` 使用已有 Chromium 调试会话。 [Playwright 浏览器配置](https://playwright.dev/python/docs/api/class-browsertype#browser-type-launch-persistent-context)
 
@@ -35,6 +35,7 @@ Windows 默认使用专用 Edge 目录，可把 `browser.channel` 改为已安�
 
 | 命令 | 操作 |
 | --- | --- |
+| `sync` | 登录后查阅后台目录，缺失章存草稿，有差异的已发布章提交修订 |
 | `plan --chapters 1,3-5 --no-write` | 预览指定章节 |
 | `draft --chapters 1` | 保存一章到草稿箱并回读标题和正文 |
 | `verify-draft --chapters 1` | 核对草稿内容 |
