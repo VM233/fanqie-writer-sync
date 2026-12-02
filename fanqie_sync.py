@@ -1,0 +1,2292 @@
+#!/usr/bin/env python3
+"""将本地章节变更安全同步到番茄作家后台。
+
+plan/baseline 只使用标准库；login/fill/apply 在运行时才需要 Playwright。
+支持整本 TXT 和分章目录。默认以本书已记录的同步版本为准。
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import dataclasses
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any, Iterable
+
+
+CONFIG_NAME = "fanqie_sync_config.json"
+WRITER_ORIGIN = "https://fanqienovel.com"
+WRITER_BOOKS_URL = f"{WRITER_ORIGIN}/main/writer/book-manage"
+PLAN_VERSION = 1
+STATE_VERSION = 1
+DRAFT_VERIFY_RETRY_DELAYS_MS = (0, 700, 1400, 2400)
+CHAPTER_HEADING_RE = re.compile(
+    r"^\s*=*\s*第\s*(?P<number>\d+)\s*章\s*(?P<title>.*?)\s*=*\s*$"
+)
+STATUS_RE = re.compile(r"审核中|修改审核中|待审核|已发布|定时发布|已提交")
+INTERMEDIATE_PUBLISH_DIALOG_RE = re.compile(
+    r"错别字|智能纠错|风险检测|发布提示|继续发布|"
+    r"非章节内容|作者有话说|是否确定提交"
+)
+
+
+class SyncError(RuntimeError):
+    pass
+
+
+class ChapterNotFound(SyncError):
+    pass
+
+
+class RemoteChapterMissing(SyncError):
+    pass
+
+
+class VolumeMismatch(SyncError):
+    pass
+
+
+@dataclasses.dataclass(frozen=True)
+class Chapter:
+    number: int
+    title: str
+    body: str
+    start_line: int
+    end_line: int
+    digest: str
+
+    def as_dict(self, include_body: bool = False) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "number": self.number,
+            "title": self.title,
+            "start_line": self.start_line,
+            "end_line": self.end_line,
+            "hash": self.digest,
+            "characters": len(self.body),
+        }
+        if include_body:
+            data["body"] = self.body
+        return data
+
+
+@dataclasses.dataclass(frozen=True)
+class Change:
+    kind: str
+    number: int
+    chapter: Chapter | None
+    previous: Chapter | None
+    compared_against: str
+
+    def as_dict(self) -> dict[str, Any]:
+        source = self.chapter or self.previous
+        return {
+            "kind": self.kind,
+            "number": self.number,
+            "title": source.title if source else "",
+            "hash": self.chapter.digest if self.chapter else None,
+            "previous_hash": self.previous.digest if self.previous else None,
+            "characters": len(self.chapter.body) if self.chapter else 0,
+            "compared_against": self.compared_against,
+        }
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def normalize_text(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+    lines = [line.rstrip() for line in text.split("\n")]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines)
+
+
+def platform_body(text: str) -> str:
+    """番茄正文不保留空段落；本地稿件仍可继续使用段间空行。"""
+    normalized = normalize_text(text)
+    return "\n".join(line for line in normalized.split("\n") if line.strip())
+
+
+def chapter_digest(title: str, body: str) -> str:
+    payload = f"{title.strip()}\0{platform_body(body)}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def parse_chapters(text: str, source: str = "<text>") -> dict[int, Chapter]:
+    lines = text.lstrip("\ufeff").splitlines()
+    headings: list[tuple[int, int, str]] = []
+    for index, line in enumerate(lines):
+        match = CHAPTER_HEADING_RE.match(line)
+        if not match:
+            continue
+        number = int(match.group("number"))
+        title = match.group("title").strip().strip("=").strip()
+        if not title:
+            raise SyncError(f"{source}:{index + 1} 的第{number}章缺少标题。")
+        headings.append((index, number, title))
+
+    if not headings:
+        raise SyncError(f"{source} 未识别到章节标题。")
+
+    chapters: dict[int, Chapter] = {}
+    for pos, (heading_index, number, title) in enumerate(headings):
+        if number in chapters:
+            raise SyncError(f"{source} 出现重复章节号：第{number}章。")
+        body_end = headings[pos + 1][0] if pos + 1 < len(headings) else len(lines)
+        body = normalize_text("\n".join(lines[heading_index + 1 : body_end]))
+        if not body:
+            raise SyncError(f"{source}:{heading_index + 1} 的第{number}章正文为空。")
+        chapters[number] = Chapter(
+            number=number,
+            title=title,
+            body=body,
+            start_line=heading_index + 1,
+            end_line=body_end,
+            digest=chapter_digest(title, body),
+        )
+    return chapters
+
+
+def run_git(args: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if check and result.returncode != 0:
+        raise SyncError(result.stderr.strip() or f"git {' '.join(args)} 执行失败。")
+    return result
+
+
+def git_root(start: Path) -> Path:
+    result = run_git(["rev-parse", "--show-toplevel"], start)
+    return Path(result.stdout.strip()).resolve()
+
+
+def git_commit(root: Path) -> str:
+    return run_git(["rev-parse", "--verify", "HEAD"], root, check=False).stdout.strip()
+
+
+def git_file_at_ref(root: Path, file_path: Path, ref: str) -> str | None:
+    try:
+        relative = file_path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError as exc:
+        raise SyncError(f"正文文件必须位于 Git 仓库内：{file_path}") from exc
+    result = run_git(["show", f"{ref}:{relative}"], root, check=False)
+    if result.returncode != 0:
+        return None
+    return result.stdout
+
+
+def load_json(path: Path, default: Any) -> Any:
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SyncError(f"无法读取 JSON：{path}：{exc}") from exc
+
+
+def save_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    temporary.replace(path)
+
+
+def find_config() -> Path:
+    cwd = Path.cwd()
+    for directory in (cwd, *cwd.parents):
+        candidate = directory / CONFIG_NAME
+        if candidate.is_file():
+            return candidate
+    return Path(__file__).with_name(CONFIG_NAME)
+
+
+def load_config(config_path: Path) -> dict[str, Any]:
+    config_path = config_path.resolve()
+    config = load_json(config_path, None)
+    if not isinstance(config, dict):
+        raise SyncError(f"配置文件不存在或格式错误：{config_path}")
+    local_path = config_path.with_name(f"{config_path.stem}.local{config_path.suffix}")
+    local = load_json(local_path, {})
+    if not isinstance(local, dict):
+        raise SyncError(f"本地配置必须是 JSON 对象：{local_path}")
+    browser = config.get("browser", {})
+    local_browser = local.get("browser", {})
+    if not isinstance(browser, dict) or not isinstance(local_browser, dict):
+        raise SyncError("browser 必须是 JSON 对象。")
+    config.update(local)
+    browser = {**browser, **local_browser}
+    config["browser"] = browser
+    for key in ("book_name", "manuscript"):
+        if not isinstance(config.get(key), str) or not config[key].strip():
+            raise SyncError(f"配置缺少 {key}。")
+    book_id = str(config.get("book_id") or "").strip()
+    if book_id and not re.fullmatch(r"[0-9]+", book_id):
+        raise SyncError("book_id 必须是番茄作品设置中的数字书号。")
+    config["book_id"] = book_id
+    base = config_path.parent
+    config["_config_path"] = config_path
+    config["_base"] = base
+    config["manuscript"] = (base / config["manuscript"]).resolve()
+    config["state_file"] = (base / config.get("state_file", ".fanqie-sync/state.json")).resolve()
+    config["artifact_dir"] = (
+        base / config.get("artifact_dir", ".fanqie-sync/artifacts")
+    ).resolve()
+    browser.setdefault("mode", "persistent")
+    browser.setdefault("channel", "msedge" if os.name == "nt" else None)
+    browser.setdefault("headless", False)
+    browser.setdefault("cdp_url", "http://127.0.0.1:9222")
+    browser["profile_dir"] = (
+        base / browser.get("profile_dir", ".fanqie-sync/browser-profile")
+    ).resolve()
+    config.setdefault("baseline_ref", None)
+    if config["baseline_ref"] is not None and (
+        not isinstance(config["baseline_ref"], str) or not config["baseline_ref"].strip()
+    ):
+        raise SyncError("baseline_ref 必须是 Git 引用或 null。")
+    config.setdefault("max_apply_chapters", 10)
+    config.setdefault("max_manage_pages", 30)
+    for key in ("max_apply_chapters", "max_manage_pages"):
+        if type(config[key]) is not int or config[key] < 1:
+            raise SyncError(f"{key} 必须是正整数。")
+    config.setdefault("ai_declaration", None)
+    config.setdefault("create_missing_chapters", False)
+    config.setdefault("missing_chapters_to_draft", True)
+    for key in ("create_missing_chapters", "missing_chapters_to_draft"):
+        if type(config[key]) is not bool:
+            raise SyncError(f"{key} 必须是布尔值。")
+    if type(browser["headless"]) is not bool:
+        raise SyncError("browser.headless 必须是布尔值。")
+    rules = config.setdefault("volume_rules", [])
+    if not isinstance(rules, list):
+        raise SyncError("volume_rules 必须是数组。")
+    normalized_rules: list[dict[str, Any]] = []
+    for rule in rules:
+        if not isinstance(rule, dict) or not rule.get("start_chapter") or not rule.get("volume"):
+            raise SyncError("volume_rules 每项必须包含 start_chapter 和 volume。")
+        start = int(rule["start_chapter"])
+        if start <= 0:
+            raise SyncError("volume_rules.start_chapter 必须大于 0。")
+        normalized_rules.append({"start_chapter": start, "volume": str(rule["volume"]).strip()})
+    starts = [rule["start_chapter"] for rule in normalized_rules]
+    if len(starts) != len(set(starts)):
+        raise SyncError("volume_rules 不能出现重复的 start_chapter。")
+    config["volume_rules"] = sorted(normalized_rules, key=lambda item: item["start_chapter"])
+    return config
+
+
+def volume_for_chapter(config: dict[str, Any], number: int) -> str | None:
+    selected: str | None = None
+    for rule in config.get("volume_rules", []):
+        if number < int(rule["start_chapter"]):
+            break
+        selected = str(rule["volume"])
+    return selected
+
+
+def load_state(config: dict[str, Any]) -> dict[str, Any]:
+    state = load_json(
+        config["state_file"],
+        {"version": STATE_VERSION, "book_id": str(config["book_id"]), "chapters": {}},
+    )
+    if not isinstance(state, dict) or not isinstance(state.get("chapters"), dict):
+        raise SyncError("同步状态格式错误。")
+    if str(state.get("book_id")) != str(config["book_id"]):
+        raise SyncError("同步状态中的 book_id 与配置不一致，拒绝继续。")
+    state.setdefault("version", STATE_VERSION)
+    state.setdefault("chapters", {})
+    state.setdefault("ignored_deleted_chapters", {})
+    return state
+
+
+def parse_chapter_directory(
+    files: Iterable[tuple[str, str]], source: str
+) -> dict[int, Chapter]:
+    chapters: dict[int, Chapter] = {}
+    names: dict[int, str] = {}
+    for filename, text in files:
+        path = f"{source}/{filename}"
+        lines = text.lstrip("\ufeff").splitlines()
+        first = next((index for index, line in enumerate(lines) if line.strip()), None)
+        match = CHAPTER_HEADING_RE.fullmatch(lines[first]) if first is not None else None
+        if match is None:
+            raise SyncError(f"{path} 的首个非空行缺少章号和标题。")
+        number = int(match.group("number"))
+        title = match.group("title").strip().strip("=").strip()
+        body = normalize_text("\n".join(lines[first + 1:]))
+        named = re.match(r"^第\s*(\d+)\s*章", filename)
+        if named and int(named.group(1)) != number:
+            raise SyncError(f"{path} 的文件名与章首章号不符。")
+        if not title or not body:
+            raise SyncError(f"{path} 的第{number}章缺少标题或正文。")
+        if number in chapters:
+            raise SyncError(f"{source} 重复第{number}章：{names[number]}、{filename}。")
+        chapters[number] = Chapter(
+            number, title, body, first + 1, len(lines), chapter_digest(title, body)
+        )
+        names[number] = filename
+    return chapters
+
+
+def read_manuscript(manuscript: Path) -> dict[int, Chapter]:
+    if manuscript.is_file():
+        return parse_chapters(manuscript.read_text(encoding="utf-8-sig"), str(manuscript))
+    if not manuscript.is_dir():
+        raise SyncError(f"正文 TXT 或章节目录不存在：{manuscript}")
+    files = sorted(path for path in manuscript.iterdir() if path.is_file() and path.suffix.lower() == ".txt")
+    if not files:
+        raise SyncError(f"章节目录中没有 TXT：{manuscript}")
+    texts = ((path.name, path.read_text(encoding="utf-8-sig")) for path in files)
+    return parse_chapter_directory(texts, str(manuscript))
+
+
+def git_chapters_at_ref(root: Path, manuscript: Path, ref: str) -> dict[int, Chapter]:
+    commit = run_git(
+        ["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"], root
+    ).stdout.strip()
+    if manuscript.is_file():
+        text = git_file_at_ref(root, manuscript, commit)
+        return parse_chapters(text, f"{ref}:{manuscript.name}") if text is not None else {}
+
+    relative = manuscript.relative_to(root).as_posix()
+    tree = commit if relative == "." else f"{commit}:{relative}"
+    listing = run_git(["ls-tree", "-z", tree], root, check=False)
+    if listing.returncode:
+        return {}
+    entries: list[tuple[str, str]] = []
+    for entry in filter(None, listing.stdout.split("\0")):
+        metadata, filename = entry.split("\t", 1)
+        mode, kind, oid = metadata.split()
+        if kind == "blob" and mode.startswith("100") and filename.lower().endswith(".txt"):
+            entries.append((oid, filename))
+    if not entries:
+        return {}
+    result = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        input="".join(f"{oid}\n" for oid, _ in entries).encode("ascii"),
+        cwd=root, capture_output=True,
+    )
+    if result.returncode:
+        raise SyncError("无法批量读取 Git 基线中的章节。")
+
+    def texts():
+        cursor = 0
+        for oid, filename in entries:
+            end = result.stdout.index(b"\n", cursor)
+            header = result.stdout[cursor:end].split()
+            if len(header) != 3 or header[:2] != [oid.encode("ascii"), b"blob"]:
+                raise SyncError(f"Git 基线无法读取章节：{filename}")
+            start = end + 1
+            cursor = start + int(header[2])
+            if result.stdout[cursor:cursor + 1] != b"\n":
+                raise SyncError(f"Git 基线中的章节长度不符：{filename}")
+            yield filename, result.stdout[start:cursor].decode("utf-8-sig")
+            cursor += 1
+
+    return parse_chapter_directory(texts(), f"{ref}:{relative}")
+
+
+def current_and_baseline(config: dict[str, Any]) -> tuple[Path, dict[int, Chapter], dict[int, Chapter]]:
+    manuscript: Path = config["manuscript"]
+    current = read_manuscript(manuscript)
+    root = git_root(manuscript if manuscript.is_dir() else manuscript.parent)
+    ref = config.get("baseline_ref")
+    baseline = git_chapters_at_ref(root, manuscript, ref) if ref else {}
+    return root, current, baseline
+
+
+def calculate_changes(
+    config: dict[str, Any], include_all: bool = False
+) -> tuple[Path, dict[int, Chapter], list[Change]]:
+    state = load_state(config)
+    original_ref = config.get("baseline_ref")
+    effective_ref = (state.get("last_successful_git_commit") or original_ref) if original_ref else None
+    config["baseline_ref"] = effective_ref
+    try:
+        root, current, baseline = current_and_baseline(config)
+    finally:
+        config["baseline_ref"] = original_ref
+    synced = state["chapters"]
+    ignored_deleted = state.get("ignored_deleted_chapters", {})
+    changes: list[Change] = []
+
+    state_numbers = {int(number) for number in synced if str(number).isdigit()}
+    for number in sorted(set(current) | set(baseline) | state_numbers):
+        chapter = current.get(number)
+        previous = baseline.get(number)
+        state_entry = synced.get(str(number))
+        ignored_entry = ignored_deleted.get(str(number))
+        compared_against = f"git:{effective_ref}" if effective_ref else "no-baseline"
+
+        if chapter is None:
+            if ignored_entry:
+                continue
+            if previous is None and state_entry:
+                previous = Chapter(
+                    number=number,
+                    title=state_entry.get("title") or "未知标题",
+                    body="",
+                    start_line=0,
+                    end_line=0,
+                    digest=state_entry.get("hash") or "",
+                )
+                compared_against = "last-successful-sync"
+            changes.append(Change("deleted", number, None, previous, compared_against))
+            continue
+        if ignored_entry:
+            changes.append(
+                Change("added", number, chapter, previous, "accepted-local-deletion")
+            )
+            continue
+        if include_all:
+            changes.append(Change("all", number, chapter, previous, "--all"))
+            continue
+        if state_entry and state_entry.get("hash"):
+            compared_against = "last-successful-sync"
+            if chapter.digest != state_entry["hash"]:
+                changes.append(Change("modified", number, chapter, previous, compared_against))
+            continue
+        if previous is None:
+            changes.append(Change("added", number, chapter, None, compared_against))
+        elif chapter.digest != previous.digest:
+            changes.append(Change("modified", number, chapter, previous, compared_against))
+
+    return root, current, changes
+
+
+def parse_chapter_selection(value: str | None) -> set[int] | None:
+    if not value:
+        return None
+    selected: set[int] = set()
+    for part in value.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            left, right = token.split("-", 1)
+            start, end = int(left), int(right)
+            if start > end:
+                raise SyncError(f"章节范围倒置：{token}")
+            selected.update(range(start, end + 1))
+        else:
+            selected.add(int(token))
+    return selected
+
+
+def filter_changes(changes: Iterable[Change], selection: set[int] | None) -> list[Change]:
+    result = list(changes)
+    if selection is not None:
+        result = [change for change in result if change.number in selection]
+    return result
+
+
+def print_plan(changes: list[Change]) -> None:
+    if not changes:
+        print("没有检测到需要同步的章节。")
+        return
+    labels = {"modified": "修改", "added": "新增", "deleted": "删除(阻止)", "all": "全部"}
+    print(f"检测到 {len(changes)} 个章节变更：")
+    print("状态       章节       字符数   标题")
+    print("-" * 72)
+    for change in changes:
+        chapter = change.chapter or change.previous
+        chars = len(change.chapter.body) if change.chapter else 0
+        title = chapter.title if chapter else "未知标题"
+        label = labels[change.kind]
+        if change.kind == "added" and change.compared_against == "no-baseline":
+            label = "待核对"
+        print(f"{label:<10} 第{change.number:<4}章 {chars:>7}   {title}")
+
+
+def write_plan(config: dict[str, Any], root: Path, changes: list[Change]) -> Path:
+    plan_path = config["state_file"].parent / "last-plan.json"
+    save_json(
+        plan_path,
+        {
+            "version": PLAN_VERSION,
+            "created_at": now_iso(),
+            "git_commit": git_commit(root),
+            "book_id": str(config["book_id"]),
+            "book_name": config["book_name"],
+            "changes": [change.as_dict() for change in changes],
+        },
+    )
+    return plan_path
+
+
+def require_playwright() -> Any:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise SyncError(
+            "缺少 Playwright。请在工具目录运行："
+            "python -m pip install -r requirements-fanqie-sync.txt"
+        ) from exc
+    return sync_playwright
+
+
+@contextlib.contextmanager
+def exclusive_lock(lock_path: Path):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as lock:
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            def acquire():
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+
+            def release():
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            def acquire():
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def release():
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+        try:
+            acquire()
+        except OSError as exc:
+            raise SyncError(f"同步目录或浏览器配置正被占用：{lock_path}") from exc
+        try:
+            yield
+        finally:
+            release()
+
+
+@contextlib.contextmanager
+def browser_session(config: dict[str, Any], force_headed: bool = False):
+    browser_cfg = config["browser"]
+    profile_lock = (
+        exclusive_lock(browser_cfg["profile_dir"] / "fanqie-sync.lock")
+        if browser_cfg["mode"] == "persistent" else contextlib.nullcontext()
+    )
+    with profile_lock:
+        sync_playwright = require_playwright()
+        playwright = sync_playwright().start()
+        context = None
+        owned_context = False
+        owned_pages: list[Any] = []
+
+        def track_page(page):
+            owned_pages.append(page)
+            page.on("popup", track_page)
+
+        try:
+            if browser_cfg["mode"] == "cdp":
+                browser = playwright.chromium.connect_over_cdp(browser_cfg["cdp_url"])
+                if not browser.contexts:
+                    raise SyncError("CDP 浏览器没有可用 context。")
+                context = browser.contexts[0]
+                track_page(context.new_page())
+            elif browser_cfg["mode"] == "persistent":
+                browser_cfg["profile_dir"].mkdir(parents=True, exist_ok=True)
+                try:
+                    context = playwright.chromium.launch_persistent_context(
+                        user_data_dir=str(browser_cfg["profile_dir"]),
+                        channel=browser_cfg.get("channel") or None,
+                        headless=(
+                            False
+                            if force_headed
+                            else bool(browser_cfg.get("headless", False))
+                        ),
+                        viewport={"width": 1440, "height": 1000},
+                        accept_downloads=False,
+                    )
+                except Exception as exc:
+                    raise SyncError(
+                        "专用浏览器启动失败；请核对 browser.channel 对应的浏览器及配置目录占用。"
+                    ) from exc
+                owned_context = True
+            else:
+                raise SyncError(f"未知浏览器模式：{browser_cfg['mode']}")
+            page = owned_pages[0] if owned_pages else (context.pages[0] if context.pages else context.new_page())
+            yield context, page
+        finally:
+            for owned_page in reversed(owned_pages):
+                with contextlib.suppress(Exception):
+                    owned_page.close()
+            if owned_context and context is not None:
+                context.close()
+            # CDP 模式绝不能 browser.close()，否则会关闭用户现有浏览器。
+            playwright.stop()
+
+
+def manage_url(config: dict[str, Any], page_type: str = "1") -> str:
+    name = urllib.parse.quote(str(config["book_name"]), safe="")
+    return (
+        f"{WRITER_ORIGIN}/main/writer/chapter-manage/"
+        f"{config['book_id']}&{name}?type={page_type}"
+    )
+
+
+def is_logged_in(page: Any) -> bool:
+    url = urllib.parse.urlsplit(page.url)
+    if (url.scheme, url.hostname) != ("https", "fanqienovel.com"):
+        return False
+    path = url.path.lower()
+    return path.startswith("/main/writer/") and not any(
+        word in path.split("/") for word in ("login", "passport", "auth")
+    )
+
+
+def wait_for_page(page: Any, milliseconds: int = 2500) -> None:
+    with contextlib.suppress(Exception):
+        page.wait_for_load_state("domcontentloaded", timeout=15_000)
+    page.wait_for_timeout(milliseconds)
+
+
+def goto_page(page: Any, url: str, retries: int = 2) -> None:
+    """容忍番茄登录完成/SPA 初始化时抢先触发的重定向。"""
+    last_error: Exception | None = None
+    for attempt in range(retries + 1):
+        try:
+            page.goto(url, wait_until="commit", timeout=25_000)
+            wait_for_page(page)
+            return
+        except Exception as exc:
+            last_error = exc
+            message = str(exc)
+            if "interrupted by another navigation" not in message:
+                raise SyncError(f"页面导航失败：{message}") from exc
+            wait_for_page(page, 1200)
+            if attempt < retries:
+                continue
+    raise SyncError(f"页面连续发生导航竞态：{last_error}")
+
+
+def visible_locator(locator: Any) -> Any | None:
+    for index in range(locator.count()):
+        item = locator.nth(index)
+        with contextlib.suppress(Exception):
+            if item.is_visible():
+                return item
+    return None
+
+
+def dismiss_guides(page: Any) -> None:
+    # 不点击“下一步”，避免误入提交链路；只清理明确的教程按钮。
+    dialogs = page.locator(
+        '[role="dialog"], .arco-modal, .byte-modal, .reactour__helper, [class*="reactour"]'
+    )
+    for _ in range(6):
+        clicked = False
+        for index in range(dialogs.count()):
+            dialog = dialogs.nth(index)
+            with contextlib.suppress(Exception):
+                if not dialog.is_visible():
+                    continue
+                text = dialog.inner_text()
+                classes = dialog.get_attribute("class") or ""
+                is_tutorial = "reactour" in classes.lower() or bool(
+                    re.search(r"引导|教程|欢迎|这里可以设置分卷", text)
+                )
+                if not is_tutorial and not re.search(r"知道了|跳过|完成", text):
+                    continue
+                labels = ["我知道了", "知道了", "跳过", "完成"]
+                if is_tutorial:
+                    labels.append("下一步")
+                for label in labels:
+                    button = visible_locator(dialog.get_by_text(label, exact=True))
+                    if button:
+                        button.click()
+                        page.wait_for_timeout(400)
+                        clicked = True
+                        break
+            if clicked:
+                break
+        if not clicked:
+            return
+
+
+def continue_latest_draft(page: Any) -> bool:
+    dialogs = page.locator('[role="dialog"], .arco-modal, .byte-modal')
+    for index in range(dialogs.count()):
+        dialog = dialogs.nth(index)
+        try:
+            if not dialog.is_visible():
+                continue
+            text = dialog.inner_text()
+            if not re.search(r"有刚刚更新的(?:草稿|章节)", text):
+                continue
+            button = visible_locator(dialog.get_by_text("继续编辑", exact=True))
+            if button is None:
+                raise SyncError("检测到草稿恢复弹窗，但未找到“继续编辑”。")
+            button.click()
+            page.wait_for_timeout(1000)
+            return True
+        except SyncError:
+            raise
+        except Exception:
+            continue
+    return False
+
+
+def chapter_row_on_current_page(page: Any, number: int) -> tuple[Any, str] | None:
+    pattern = re.compile(rf"第\s*{number}\s*章(?:\D|$)")
+    rows = page.locator("tr, li, .chapter-item, [class*='chapter-item']")
+    candidates: list[tuple[int, int, str]] = []
+    for index in range(rows.count()):
+        row = rows.nth(index)
+        try:
+            if not row.is_visible():
+                continue
+            text = re.sub(r"\s+", " ", row.inner_text()).strip()
+            if pattern.search(text):
+                candidates.append((len(text), index, text))
+        except Exception:
+            continue
+    if not candidates:
+        return None
+    _, index, text = min(candidates)
+    return rows.nth(index), text
+
+
+def indexed_chapter_rows_on_current_page(page: Any) -> list[tuple[int, Any, str]]:
+    rows = page.locator("tr")
+    pattern = re.compile(r"第\s*(\d+)\s*章")
+    result: list[tuple[int, Any, str]] = []
+    for index in range(rows.count()):
+        row = rows.nth(index)
+        try:
+            if not row.is_visible():
+                continue
+            text = re.sub(r"\s+", " ", row.inner_text()).strip()
+            match = pattern.search(text)
+            if match:
+                result.append((int(match.group(1)), row, text))
+        except Exception:
+            continue
+    return result
+
+
+def page_index_key(volume: str | None) -> str:
+    return volume or "__default__"
+
+
+def published_lookup_cache_enabled(config: dict[str, Any]) -> bool:
+    return bool(config.get("_published_lookup_cache_enabled", True))
+
+
+def remember_chapter_pages(
+    config: dict[str, Any], volume: str | None, page_number: int, numbers: Iterable[int]
+) -> None:
+    if not published_lookup_cache_enabled(config):
+        return
+    index = config.setdefault("_published_page_index", {})
+    volume_index = index.setdefault(page_index_key(volume), {})
+    locations = config.setdefault("_published_chapter_locations", {})
+    for number in numbers:
+        volume_index[str(number)] = page_number
+        locations[str(number)] = {"volume": volume, "page": page_number}
+
+
+def cached_chapter_page(
+    config: dict[str, Any], volume: str | None, number: int
+) -> int | None:
+    value = (
+        config.get("_published_page_index", {})
+        .get(page_index_key(volume), {})
+        .get(str(number))
+    )
+    return int(value) if value is not None else None
+
+
+def cached_chapter_location(
+    config: dict[str, Any], number: int
+) -> tuple[str | None, int] | None:
+    value = config.get("_published_chapter_locations", {}).get(str(number))
+    if not value:
+        return None
+    return value.get("volume"), int(value["page"])
+
+
+def forget_cached_chapter_page(
+    config: dict[str, Any], volume: str | None, number: int
+) -> None:
+    volume_index = config.get("_published_page_index", {}).get(
+        page_index_key(volume), {}
+    )
+    volume_index.pop(str(number), None)
+    location = config.get("_published_chapter_locations", {}).get(str(number))
+    if location and location.get("volume") == volume:
+        config["_published_chapter_locations"].pop(str(number), None)
+
+
+def index_and_find_on_current_page(
+    page: Any,
+    config: dict[str, Any],
+    volume: str | None,
+    page_number: int,
+    target_number: int,
+) -> tuple[Any, str] | None:
+    entries = indexed_chapter_rows_on_current_page(page)
+    remember_chapter_pages(
+        config, volume, page_number, (number for number, _, _ in entries)
+    )
+    for number, row, text in entries:
+        if number == target_number:
+            return row, text
+    # 兼容未来不再使用 table/tr 的页面结构；正常表格页不会重复读取。
+    if not entries:
+        return chapter_row_on_current_page(page, target_number)
+    return None
+
+
+def manage_volume_select(page: Any) -> Any | None:
+    selectors = page.locator(".serial-select:not(.chapter-status-select)")
+    return visible_locator(selectors)
+
+
+def current_manage_volume(page: Any) -> str | None:
+    selector = manage_volume_select(page)
+    if selector is None:
+        return None
+    return re.sub(r"\s+", " ", selector.inner_text()).strip()
+
+
+def list_manage_volumes(page: Any) -> list[str]:
+    selector = manage_volume_select(page)
+    if selector is None:
+        return []
+    current = current_manage_volume(page)
+    selector.click()
+    page.wait_for_timeout(250)
+    options = page.locator("li.byte-select-option.chapter-select-option")
+    result: list[str] = []
+    for index in range(options.count()):
+        option = options.nth(index)
+        with contextlib.suppress(Exception):
+            if option.is_visible():
+                name = re.sub(r"\s+", " ", option.inner_text()).strip()
+                if name and name not in result:
+                    result.append(name)
+    page.keyboard.press("Escape")
+    if current and current not in result:
+        result.append(current)
+    return result
+
+
+def select_manage_volume(page: Any, volume: str) -> None:
+    current = current_manage_volume(page)
+    if current == volume:
+        return
+    selector = manage_volume_select(page)
+    if selector is None:
+        raise SyncError(f"章节管理页没有分卷选择器，无法切换到“{volume}”。")
+    selector.click()
+    page.wait_for_timeout(250)
+    options = page.locator("li.byte-select-option.chapter-select-option")
+    target = None
+    available: list[str] = []
+    for index in range(options.count()):
+        option = options.nth(index)
+        try:
+            if not option.is_visible():
+                continue
+            name = re.sub(r"\s+", " ", option.inner_text()).strip()
+            available.append(name)
+            if name == volume:
+                target = option
+        except Exception:
+            continue
+    if target is None:
+        page.keyboard.press("Escape")
+        raise SyncError(
+            f"番茄后台没有分卷“{volume}”；当前可选：{', '.join(available) or '无'}。"
+        )
+    target.click()
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        page.wait_for_timeout(200)
+        if current_manage_volume(page) == volume:
+            # 分卷切换会重新请求章节表，留出稳定时间，空卷也能正常通过。
+            page.wait_for_timeout(1200)
+            return
+    raise SyncError(f"切换到分卷“{volume}”超时。")
+
+
+def scan_current_volume_pages(
+    page: Any,
+    config: dict[str, Any],
+    number: int,
+    volume: str | None = None,
+    use_page_cache: bool = False,
+    announce_cache_hit: bool = True,
+) -> tuple[Any, str] | None:
+    if use_page_cache:
+        cached_page = cached_chapter_page(config, volume, number)
+        if cached_page is not None:
+            if announce_cache_hit:
+                print(
+                    f"章节页码索引命中：第{number}章位于"
+                    f"{volume or '默认分卷'}第{cached_page}页，直接跳转。"
+                )
+            if goto_manage_page_number(page, cached_page):
+                found = index_and_find_on_current_page(
+                    page, config, volume, cached_page, number
+                )
+                if found:
+                    return found
+            # 新增、删除或审核状态变化可能让页码移动；失效后从第一页重建。
+            forget_cached_chapter_page(config, volume, number)
+            goto_manage_page_number(page, 1)
+
+    for _ in range(int(config["max_manage_pages"])):
+        page_number = current_manage_page_number(page)
+        found = (
+            index_and_find_on_current_page(
+                page, config, volume, page_number, number
+            )
+            if use_page_cache
+            else chapter_row_on_current_page(page, number)
+        )
+        if found:
+            return found
+        if not click_next_manage_page(page):
+            return None
+    raise SyncError(f"扫描达到 max_manage_pages，无法确认第{number}章是否存在。")
+
+
+def current_manage_page_number(page: Any) -> int:
+    active = page.locator(
+        ".arco-pagination-item-active, .byte-pagination-item-active, "
+        "[aria-current='page']"
+    )
+    with contextlib.suppress(Exception):
+        text = active.first.inner_text().strip()
+        if text.isdigit():
+            return int(text)
+    return 1
+
+
+def goto_manage_page_number(page: Any, target_page: int) -> bool:
+    if target_page <= 0:
+        return False
+    if current_manage_page_number(page) == target_page:
+        return True
+    candidates = page.locator(
+        ".arco-pagination-item:not(.arco-pagination-item-next):not(.arco-pagination-item-previous), "
+        ".byte-pagination-item:not(.byte-pagination-item-next):not(.byte-pagination-item-previous)"
+    )
+    target = None
+    for index in range(candidates.count()):
+        item = candidates.nth(index)
+        with contextlib.suppress(Exception):
+            if item.is_visible() and item.inner_text().strip() == str(target_page):
+                target = item
+                break
+    if target is None:
+        return False
+    target.click()
+    deadline = time.time() + 6
+    while time.time() < deadline:
+        page.wait_for_timeout(200)
+        if current_manage_page_number(page) == target_page:
+            page.wait_for_timeout(500)
+            return True
+    return False
+
+
+def click_next_manage_page(page: Any) -> bool:
+    candidates = page.locator(
+        ".arco-pagination-item-next, .byte-pagination-item-next, "
+        "button[aria-label='下一页'], button[title='下一页'], li[aria-label='下一页']"
+    )
+    next_button = visible_locator(candidates)
+    if next_button is None:
+        return False
+    disabled = next_button.get_attribute("disabled") is not None
+    aria_disabled = next_button.get_attribute("aria-disabled") == "true"
+    classes = next_button.get_attribute("class") or ""
+    if disabled or aria_disabled or "disabled" in classes.lower():
+        return False
+    active = page.locator(
+        ".arco-pagination-item-active, .byte-pagination-item-active, "
+        "[aria-current='page']"
+    )
+    previous = ""
+    with contextlib.suppress(Exception):
+        previous = active.first.inner_text()
+    next_button.click()
+    page.wait_for_timeout(1500)
+    current = ""
+    with contextlib.suppress(Exception):
+        current = active.first.inner_text()
+    # 某些版本没有当前页标记；按钮已确认可用且点击成功时继续扫描，由最大页数兜底。
+    if previous and current and current == previous:
+        raise SyncError("章节列表点击下一页后页码没有变化。")
+    return True
+
+
+def find_chapter_row(
+    page: Any,
+    config: dict[str, Any],
+    number: int,
+    page_type: str = "1",
+    announce_cache_hits: bool = True,
+) -> tuple[Any, str]:
+    goto_page(page, manage_url(config, page_type))
+    if not is_logged_in(page):
+        raise SyncError("番茄登录态无效，请先运行 login。")
+    dismiss_guides(page)
+
+    # 草稿箱是全卷合并列表，没有分卷选择器；打开草稿后再核对所属卷。
+    if page_type == "2":
+        found = scan_current_volume_pages(page, config, number)
+        if found:
+            return found
+        raise ChapterNotFound(f"草稿箱未找到第{number}章。")
+
+    volumes = list_manage_volumes(page)
+    desired = volume_for_chapter(config, number)
+    if desired and desired not in volumes:
+        raise SyncError(
+            f"第{number}章配置到分卷“{desired}”，但番茄后台没有该分卷。"
+        )
+    cache_enabled = published_lookup_cache_enabled(config)
+    cached_location = cached_chapter_location(config, number) if cache_enabled else None
+    if cached_location is not None:
+        cached_volume, cached_page = cached_location
+        if cached_volume is None or cached_volume in volumes:
+            if cached_volume is not None:
+                select_manage_volume(page, cached_volume)
+            if announce_cache_hits:
+                print(
+                    f"章节索引命中：第{number}章位于"
+                    f"{cached_volume or '默认分卷'}第{cached_page}页，直接跳转。"
+                )
+            found = scan_current_volume_pages(
+                page,
+                config,
+                number,
+                volume=cached_volume,
+                use_page_cache=True,
+                announce_cache_hit=False,
+            )
+            if found:
+                if desired and cached_volume != desired:
+                    raise VolumeMismatch(
+                        f"第{number}章实际位于“{cached_volume}”，配置要求“{desired}”。"
+                    )
+                return found
+    ordered = list(volumes)
+    if desired:
+        ordered = [desired, *[volume for volume in volumes if volume != desired]]
+    if not ordered:
+        # 兼容尚未启用分卷控件的旧页面。
+        found = scan_current_volume_pages(
+            page,
+            config,
+            number,
+            volume=None,
+            use_page_cache=cache_enabled,
+            announce_cache_hit=announce_cache_hits,
+        )
+        if found:
+            return found
+    else:
+        for volume in ordered:
+            select_manage_volume(page, volume)
+            found = scan_current_volume_pages(
+                page,
+                config,
+                number,
+                volume=volume,
+                use_page_cache=cache_enabled,
+                announce_cache_hit=announce_cache_hits,
+            )
+            if not found:
+                continue
+            if desired and volume != desired:
+                raise VolumeMismatch(
+                    f"第{number}章实际位于“{volume}”，配置要求“{desired}”；"
+                    "已停止，避免在错误分卷修改或创建重名章节。"
+                )
+            return found
+    location = "草稿箱" if page_type == "2" else "已发布章节"
+    raise ChapterNotFound(f"{location}未找到第{number}章。")
+
+
+def editor_volume(page: Any, config: dict[str, Any]) -> str | None:
+    # 编辑器顶部会把“书名 + 卷名”渲染在同一文本节点中，因此不能只依赖
+    # get_by_text(..., exact=True)。优先从页面开头的可见文本识别完整卷名。
+    body_text = page.locator("body").inner_text()
+    header_text = "\n".join(body_text.splitlines()[:12])
+    for rule in config.get("volume_rules", []):
+        name = str(rule["volume"])
+        if name in header_text:
+            return name
+        with contextlib.suppress(Exception):
+            if visible_locator(page.get_by_text(name, exact=True)) is not None:
+                return name
+    return None
+
+
+def assert_editor_volume(page: Any, config: dict[str, Any], chapter: Chapter) -> str | None:
+    desired = volume_for_chapter(config, chapter.number)
+    if not desired:
+        return None
+    actual = editor_volume(page, config)
+    if actual != desired:
+        raise VolumeMismatch(
+            f"第{chapter.number}章编辑器所属分卷为“{actual or '无法识别'}”，"
+            f"配置要求“{desired}”；已停止，正文尚未填写。"
+        )
+    return actual
+
+
+def open_existing_editor(
+    page: Any, config: dict[str, Any], chapter: Chapter, page_type: str = "1"
+) -> Any:
+    row, row_text = find_chapter_row(page, config, chapter.number, page_type)
+    if re.search(r"不可编辑|禁止修改", row_text):
+        raise SyncError(f"第{chapter.number}章当前不可编辑：{row_text}")
+
+    links = row.locator("a[href*='/publish/']")
+    for index in range(links.count()):
+        link = links.nth(index)
+        if not link.is_visible():
+            continue
+        href = link.get_attribute("href")
+        if href:
+            goto_page(page, urllib.parse.urljoin(page.url, href))
+            continue_latest_draft(page)
+            dismiss_guides(page)
+            assert_editor_volume(page, config, chapter)
+            return page
+
+    edit = visible_locator(
+        row.locator(
+            "button:has-text('编辑'), a:has-text('编辑'), button:has-text('修改'), "
+            "a:has-text('修改'), [aria-label*='编辑'], [title*='编辑']"
+        )
+    )
+    if edit is None:
+        raise SyncError(
+            f"找到第{chapter.number}章，但没有安全可识别的编辑入口；已拒绝盲点最后一个图标。"
+        )
+    pages_before = list(page.context.pages)
+    edit.click()
+    page.wait_for_timeout(2500)
+    new_pages = [item for item in page.context.pages if item not in pages_before]
+    editor_page = new_pages[-1] if new_pages else page
+    wait_for_page(editor_page)
+    continue_latest_draft(editor_page)
+    dismiss_guides(editor_page)
+    assert_editor_volume(editor_page, config, chapter)
+    return editor_page
+
+
+def open_editor_for_change(
+    page: Any,
+    config: dict[str, Any],
+    change: Change,
+    allow_create_missing: bool,
+    missing_to_draft: bool,
+) -> tuple[Any, bool, str]:
+    chapter = change.chapter
+    assert chapter is not None
+    try:
+        return open_existing_editor(page, config, chapter, "1"), False, "published"
+    except ChapterNotFound:
+        if missing_to_draft:
+            # open_draft_editor 会优先编辑同章节号草稿；没有时才新建。
+            return open_draft_editor(page, config, chapter), True, "draft"
+        try:
+            return open_existing_editor(page, config, chapter, "2"), True, "draft"
+        except ChapterNotFound as exc:
+            if not allow_create_missing:
+                raise RemoteChapterMissing(
+                    f"第{chapter.number}章存在于 Git，但番茄已发布区和草稿箱都不存在。"
+                    "可使用 --missing-to-draft 保存为草稿，或显式传入 "
+                    "--allow-create-missing 创建发布章节。"
+                ) from exc
+            return open_new_editor(page, config, chapter), True, "published"
+
+
+def open_new_editor(page: Any, config: dict[str, Any], chapter: Chapter) -> Any:
+    goto_page(page, manage_url(config))
+    if not is_logged_in(page):
+        raise SyncError("番茄登录态无效，请先运行 login。")
+    dismiss_guides(page)
+    desired = volume_for_chapter(config, chapter.number)
+    if desired:
+        select_manage_volume(page, desired)
+    button = visible_locator(page.get_by_role("button", name="新建章节"))
+    if button is None:
+        button = visible_locator(page.get_by_text("新建章节", exact=True))
+    if button is None:
+        raise SyncError("章节管理页未找到“新建章节”。")
+    pages_before = list(page.context.pages)
+    button.click()
+    page.wait_for_timeout(2500)
+    new_pages = [item for item in page.context.pages if item not in pages_before]
+    editor_page = new_pages[-1] if new_pages else page
+    wait_for_page(editor_page)
+    dismiss_guides(editor_page)
+    assert_editor_volume(editor_page, config, chapter)
+    return editor_page
+
+
+def open_draft_editor(
+    page: Any, config: dict[str, Any], chapter: Chapter, reuse_blank: bool = False
+) -> Any:
+    goto_page(page, manage_url(config, "2"))
+    if not is_logged_in(page):
+        raise SyncError("番茄登录态无效，请先运行 login。")
+    dismiss_guides(page)
+
+    row = None
+    found = scan_current_volume_pages(page, config, chapter.number)
+    if found:
+        row = found[0]
+    elif reuse_blank:
+        goto_page(page, manage_url(config, "2"))
+        blank_rows = page.locator("tr").filter(has_text=re.compile(r"未命名草稿"))
+        row = visible_locator(blank_rows)
+
+    if row is not None:
+        link = visible_locator(row.locator("a[href*='/publish/']"))
+        if link is None:
+            raise SyncError("草稿行存在，但未找到安全可识别的编辑链接。")
+        href = link.get_attribute("href")
+        if not href:
+            raise SyncError("草稿编辑链接缺少 href。")
+        goto_page(page, urllib.parse.urljoin(page.url, href))
+        continue_latest_draft(page)
+        dismiss_guides(page)
+        for _ in range(3):
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(150)
+        assert_editor_volume(page, config, chapter)
+        return page
+
+    # 草稿不强制归卷，作者会在草稿箱中自行调整；直接使用草稿箱的新建入口。
+    new_link = visible_locator(
+        page.locator("a[href*='/publish/'][href*='newdraft']")
+    )
+    if new_link is None:
+        raise SyncError("草稿箱未找到“新建草稿”链接。")
+    href = new_link.get_attribute("href")
+    if not href:
+        raise SyncError("新建草稿链接缺少 href。")
+    goto_page(page, urllib.parse.urljoin(page.url, href))
+    continue_latest_draft(page)
+    dismiss_guides(page)
+    for _ in range(3):
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+    assert_new_draft_editor_opened(page, chapter)
+    print(f"草稿箱没有第{chapter.number}章，已进入新建草稿编辑器。")
+    return page
+
+
+def assert_new_draft_editor_opened(page: Any, chapter: Chapter) -> None:
+    parsed = urllib.parse.urlparse(page.url)
+    enter_from = urllib.parse.parse_qs(parsed.query).get("enter_from", [])
+    if "/publish/" not in parsed.path or "newdraft" not in enter_from:
+        raise SyncError(
+            f"点击“新建草稿”后没有进入新草稿编辑器：{page.url}；"
+            f"第{chapter.number}章尚未填写。"
+        )
+    # 番茄会把 /publish/?enter_from=newdraft 重定向到带草稿 ID 的地址；
+    # URL 参数和可见正文编辑器同时成立，才允许继续写入。
+    try:
+        main_editor(page)
+    except SyncError as exc:
+        raise SyncError(
+            f"已打开新草稿地址，但第{chapter.number}章的正文编辑器没有出现。"
+        ) from exc
+
+
+def main_editor(page: Any) -> Any:
+    editors = page.locator('[contenteditable="true"]')
+    candidates: list[tuple[int, int, Any]] = []
+    for index in range(editors.count()):
+        editor = editors.nth(index)
+        try:
+            box = editor.bounding_box()
+            if not editor.is_visible() or not box or box["width"] < 300 or box["height"] < 80:
+                continue
+            classes = editor.get_attribute("class") or ""
+            prose_score = 1 if "ProseMirror" in classes else 0
+            candidates.append((prose_score, int(box["width"] * box["height"]), editor))
+        except Exception:
+            continue
+    if not candidates:
+        raise SyncError("未找到可见的正文编辑器。")
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return candidates[0][2]
+
+
+SET_EDITOR_JS = r"""
+(el, content) => {
+  el.focus();
+  const selection = window.getSelection();
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  selection.removeAllRanges();
+  selection.addRange(range);
+  document.execCommand('delete', false, null);
+  const lines = content.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    if (i > 0) document.execCommand('insertParagraph', false, null);
+    document.execCommand('insertText', false, lines[i]);
+  }
+  el.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText', data: null}));
+  el.dispatchEvent(new Event('change', {bubbles: true}));
+}
+"""
+
+
+READ_EDITOR_JS = r"""
+el => {
+  const clone = el.cloneNode(true);
+  clone.querySelectorAll('.ProseMirror-widget, .syl-placeholder, [contenteditable="false"]')
+    .forEach(node => node.remove());
+  const paragraphs = clone.querySelectorAll('p');
+  if (paragraphs.length) return Array.from(paragraphs).map(p => p.textContent || '').join('\n');
+  return clone.innerText || clone.textContent || '';
+}
+"""
+
+
+def fill_editor(page: Any, chapter: Chapter, is_new: bool) -> None:
+    if is_new:
+        serial = visible_locator(page.locator("input[inputmode='numeric'], input.serial-input"))
+        if serial is None:
+            serial = visible_locator(page.get_by_placeholder("章节号"))
+        if serial is None:
+            raise SyncError("新建章节时未找到章节号输入框。")
+        serial.fill(str(chapter.number))
+
+    title = visible_locator(page.locator("input[placeholder*='标题'], input[placeholder*='章节名']"))
+    if title is None:
+        raise SyncError("未找到章节标题输入框。")
+    title.fill(chapter.title)
+
+    editor = main_editor(page)
+    upload_body = platform_body(chapter.body)
+    editor.evaluate(SET_EDITOR_JS, upload_body)
+    page.wait_for_timeout(500)
+    read_back = normalize_text(editor.evaluate(READ_EDITOR_JS))
+    expected = upload_body
+    if read_back != expected:
+        mismatch = next(
+            (index for index, pair in enumerate(zip(read_back, expected)) if pair[0] != pair[1]),
+            min(len(read_back), len(expected)),
+        )
+        raise SyncError(
+            f"第{chapter.number}章正文回读不一致，首个差异位置 {mismatch}，"
+            f"期望 {len(expected)} 字符，实际 {len(read_back)} 字符。"
+        )
+
+
+def fill_with_recovery(page: Any, chapter: Chapter, is_new: bool) -> None:
+    for attempt in range(3):
+        continue_latest_draft(page)
+        dismiss_guides(page)
+        fill_editor(page, chapter, is_new)
+        page.wait_for_timeout(1200)
+        if not continue_latest_draft(page):
+            return
+        if attempt == 2:
+            break
+    raise SyncError("草稿恢复弹窗连续出现，已停止以避免覆盖错误版本。")
+
+
+def draft_save_in_progress(page: Any) -> bool:
+    return visible_locator(page.get_by_text("保存中", exact=True)) is not None
+
+
+def wait_for_draft_save_idle(page: Any, timeout_ms: int = 6000) -> bool:
+    deadline = time.monotonic() + timeout_ms / 1000
+    while draft_save_in_progress(page):
+        if time.monotonic() >= deadline:
+            return False
+        page.wait_for_timeout(200)
+    return True
+
+
+def save_draft(page: Any, chapter: Chapter) -> None:
+    button = visible_locator(page.get_by_role("button", name="存草稿"))
+    if button is None:
+        button = visible_locator(page.locator("button:has-text('存草稿')"))
+    if button is None:
+        raise SyncError("未找到“存草稿”按钮。")
+
+    try:
+        button.wait_for(state="visible", timeout=10_000)
+        if draft_save_in_progress(page):
+            # 首次新建草稿常由编辑器自动保存，按钮此时不可用。只等待明确的
+            # “保存中”结束，不能在请求进行时跳回草稿箱，否则会取消首次保存。
+            if not wait_for_draft_save_idle(page):
+                raise SyncError("草稿持续显示“保存中”超过6秒，已停止避免中断保存。")
+        elif button.is_enabled():
+            button.click()
+            page.wait_for_timeout(800)
+            if draft_save_in_progress(page) and not wait_for_draft_save_idle(page):
+                raise SyncError("草稿持续显示“保存中”超过6秒，已停止避免中断保存。")
+        else:
+            raise SyncError("“存草稿”按钮不可用，页面也未显示“保存中”。")
+    except Exception as exc:
+        if isinstance(exc, SyncError):
+            raise
+        raise SyncError(f"保存第{chapter.number}章草稿失败：{exc}") from exc
+    body_text = page.locator("body").inner_text()
+    failure = re.search(r"保存失败|操作失败|网络异常", body_text)
+    if failure:
+        raise SyncError(f"番茄页面报告草稿保存失败：{failure.group(0)}")
+
+
+def verify_open_editor_exact(
+    page: Any, config: dict[str, Any], chapter: Chapter, location: str
+) -> None:
+    assert_editor_volume(page, config, chapter)
+    editor = main_editor(page)
+    remote_body = normalize_text(editor.evaluate(READ_EDITOR_JS))
+    expected_body = platform_body(chapter.body)
+    title_input = visible_locator(
+        page.locator("input[placeholder*='标题'], input[placeholder*='章节名']")
+    )
+    serial_input = visible_locator(
+        page.locator("input[inputmode='numeric'], input.serial-input")
+    )
+    remote_title = title_input.input_value() if title_input else ""
+    remote_serial = serial_input.input_value() if serial_input else ""
+    if remote_body != expected_body:
+        raise SyncError(
+            f"第{chapter.number}章{location}正文与本地不一致："
+            f"本地上传文本 {len(expected_body)} 字符，远端 {len(remote_body)} 字符。"
+        )
+    if remote_title != chapter.title:
+        raise SyncError(
+            f"第{chapter.number}章{location}标题不一致："
+            f"期望“{chapter.title}”，实际“{remote_title}”。"
+        )
+    if remote_serial != str(chapter.number):
+        raise SyncError(
+            f"第{chapter.number}章{location}章节号不一致："
+            f"期望 {chapter.number}，实际 {remote_serial or '空'}。"
+        )
+
+
+def find_saved_draft_row(
+    page: Any, config: dict[str, Any], chapter: Chapter
+) -> tuple[Any, str]:
+    last_error: ChapterNotFound | None = None
+    for delay_ms in DRAFT_VERIFY_RETRY_DELAYS_MS:
+        if delay_ms:
+            print(
+                f"服务器草稿列表暂未出现第{chapter.number}章，"
+                f"{delay_ms / 1000:g}秒后重试。"
+            )
+            page.wait_for_timeout(delay_ms)
+        try:
+            return find_chapter_row(page, config, chapter.number, "2")
+        except ChapterNotFound as exc:
+            last_error = exc
+    raise SyncError(
+        f"保存后服务器草稿列表仍未出现第{chapter.number}章；"
+        "可能是保存请求尚未落库，请重新运行同步，脚本会优先复用同章草稿。"
+    ) from last_error
+
+
+def current_draft_editor_url(page: Any) -> str | None:
+    parsed = urllib.parse.urlparse(page.url)
+    enter_from = urllib.parse.parse_qs(parsed.query).get("enter_from", [])
+    if not re.search(r"/publish/\d+/?$", parsed.path):
+        return None
+    if not any(value in ("newdraft", "modifydraft") for value in enter_from):
+        return None
+    return page.url
+
+
+def verify_draft_exact(page: Any, config: dict[str, Any], chapter: Chapter) -> str:
+    editor_url = current_draft_editor_url(page)
+    if editor_url:
+        print(f"正在从服务器原地回读第{chapter.number}章草稿。")
+        goto_page(page, editor_url)
+        # 不点击“继续编辑”，避免用浏览器本地恢复内容冒充服务器版本。
+        verify_open_editor_exact(page, config, chapter, "草稿")
+        return f"第{chapter.number}章 {chapter.title} 草稿（服务器原地回读已验证）"
+
+    # adopt / verify-draft 等命令从管理页开始，没有当前草稿 ID，才走列表定位。
+    row, row_text = find_saved_draft_row(page, config, chapter)
+    link = visible_locator(row.locator("a[href*='/publish/']"))
+    if link is None or not link.get_attribute("href"):
+        raise SyncError("草稿行没有安全可识别的编辑链接。")
+    goto_page(page, urllib.parse.urljoin(page.url, link.get_attribute("href")))
+    page.wait_for_timeout(1200)
+    continue_latest_draft(page)
+    verify_open_editor_exact(page, config, chapter, "草稿")
+    return row_text
+
+
+def screenshot(page: Any, config: dict[str, Any], chapter: Chapter, suffix: str) -> Path:
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    path = config["artifact_dir"] / f"{stamp}_chapter_{chapter.number}_{suffix}.png"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    page.screenshot(path=str(path), full_page=True)
+    return path
+
+
+def visible_dialogs(page: Any) -> list[Any]:
+    dialogs = page.locator('[role="dialog"], .arco-modal, .byte-modal')
+    result: list[Any] = []
+    for index in range(dialogs.count()):
+        dialog = dialogs.nth(index)
+        with contextlib.suppress(Exception):
+            if dialog.is_visible():
+                result.append(dialog)
+    return result
+
+
+def is_intermediate_publish_dialog(text: str) -> bool:
+    return bool(INTERMEDIATE_PUBLISH_DIALOG_RE.search(text))
+
+
+def reach_final_modal(page: Any, chapter: Chapter) -> Any:
+    next_button = visible_locator(page.get_by_text("下一步", exact=True))
+    if next_button is None:
+        next_button = visible_locator(page.locator(".publish-button.auto-editor-next"))
+    if next_button is None:
+        raise SyncError("未找到“下一步”按钮。")
+    next_button.click()
+    page.wait_for_timeout(1000)
+
+    for _ in range(15):
+        dialogs = visible_dialogs(page)
+        for dialog in reversed(dialogs):
+            text = re.sub(r"\s+", " ", dialog.inner_text()).strip()
+            confirm = visible_locator(dialog.get_by_text("确认发布", exact=True))
+            if confirm is not None:
+                if chapter.title not in text and f"第{chapter.number}章" not in text:
+                    raise SyncError(f"最终发布弹窗与目标章节不匹配：{text[:250]}")
+                return dialog
+
+        progressed = False
+        for dialog in reversed(dialogs):
+            text = re.sub(r"\s+", " ", dialog.inner_text()).strip()
+            if not is_intermediate_publish_dialog(text):
+                continue
+            for label in ("提交", "继续发布", "确定", "确认"):
+                button = visible_locator(dialog.get_by_text(label, exact=True))
+                if button:
+                    button.click()
+                    page.wait_for_timeout(800)
+                    progressed = True
+                    break
+            if progressed:
+                break
+        if not progressed:
+            page.wait_for_timeout(700)
+    raise SyncError("未到达最终发布确认弹窗。")
+
+
+def set_ai_declaration(modal: Any, config: dict[str, Any]) -> None:
+    declaration = config.get("ai_declaration")
+    if declaration not in ("yes", "no"):
+        raise SyncError(
+            "apply 前必须在配置中将 ai_declaration 明确设为 yes 或 no，脚本不会替作者猜测。"
+        )
+    label = "是" if declaration == "yes" else "否"
+    candidates = modal.locator("label, [role='radio'], .arco-radio, .arco-radio-wrapper")
+    target = visible_locator(candidates.filter(has_text=re.compile(rf"^\s*{label}(?:\s|$)")))
+    if target is None:
+        target = visible_locator(modal.get_by_text(label, exact=True))
+    if target is None:
+        raise SyncError(f"最终弹窗未找到 AI 声明选项“{label}”。")
+    target.click()
+
+
+def submit_and_verify(
+    page: Any,
+    config: dict[str, Any],
+    chapter: Chapter,
+    new_published: bool = False,
+) -> str:
+    modal = reach_final_modal(page, chapter)
+    set_ai_declaration(modal, config)
+    screenshot(page, config, chapter, "before_confirm")
+    confirm = visible_locator(modal.get_by_text("确认发布", exact=True))
+    if confirm is None:
+        raise SyncError("最终弹窗的“确认发布”按钮消失。")
+    confirm.click()
+    page.wait_for_timeout(2500)
+    for dialog in visible_dialogs(page):
+        still_open = False
+        with contextlib.suppress(Exception):
+            still_open = dialog.is_visible() and "确认发布" in dialog.inner_text()
+        if still_open:
+            raise SyncError("点击确认发布后弹窗仍未关闭。")
+    body_text = page.locator("body").inner_text()
+    error_match = re.search(r"发布失败|提交失败|操作失败|网络异常|内容不适合", body_text)
+    if error_match:
+        raise SyncError(f"番茄页面报告失败：{error_match.group(0)}")
+
+    if new_published:
+        config.pop("_published_page_index", None)
+        config.pop("_published_chapter_locations", None)
+    _, row_text = find_chapter_row(
+        page, config, chapter.number, announce_cache_hits=False
+    )
+    if chapter.title not in row_text:
+        raise SyncError(f"提交后章节行不匹配：{row_text}")
+    if not STATUS_RE.search(row_text):
+        raise SyncError(f"提交后找到了章节，但无法确认状态：{row_text}")
+    screenshot(page, config, chapter, "verified")
+    return row_text
+
+
+def mark_success(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    root: Path,
+    chapter: Chapter,
+    row_text: str,
+    remote_target: str = "published",
+) -> None:
+    state["chapters"][str(chapter.number)] = {
+        "title": chapter.title,
+        "hash": chapter.digest,
+        "characters": len(chapter.body),
+        "volume": volume_for_chapter(config, chapter.number),
+        "verified_at": now_iso(),
+        "git_commit": git_commit(root),
+        "remote_row_text": row_text,
+        "remote_target": remote_target,
+    }
+    state.setdefault("ignored_deleted_chapters", {}).pop(str(chapter.number), None)
+    state["updated_at"] = now_iso()
+    save_json(config["state_file"], state)
+
+
+def mark_successful_commit(config: dict[str, Any], state: dict[str, Any], root: Path) -> None:
+    state["last_successful_git_commit"] = git_commit(root)
+    state["updated_at"] = now_iso()
+    save_json(config["state_file"], state)
+
+
+def command_plan(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    root, _, changes = calculate_changes(config, include_all=args.all)
+    changes = filter_changes(changes, parse_chapter_selection(args.chapters))
+    print_plan(changes)
+    if not args.no_write:
+        plan_path = write_plan(config, root, changes)
+        print(f"\n计划已写入：{plan_path}")
+    if any(change.kind == "deleted" for change in changes):
+        print("检测到删除/重编号，apply 会拒绝执行。")
+        return 2
+    return 0
+
+
+def command_baseline(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    if not args.accept_current:
+        raise SyncError("baseline 必须显式传入 --accept-current。")
+    root, current, _ = current_and_baseline(config)
+    state = load_state(config)
+    for chapter in current.values():
+        state["chapters"][str(chapter.number)] = {
+            "title": chapter.title,
+            "hash": chapter.digest,
+            "characters": len(chapter.body),
+            "volume": volume_for_chapter(config, chapter.number),
+            "verified_at": None,
+            "git_commit": git_commit(root),
+            "remote_row_text": "baseline accepted locally; not remotely verified",
+        }
+    state["updated_at"] = now_iso()
+    save_json(config["state_file"], state)
+    print(f"已将 {len(current)} 章标记为本地基线：{config['state_file']}")
+    return 0
+
+
+def command_login(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    # 登录必须显示浏览器，便于扫码、验证码或安全校验；日常同步仍按配置后台运行。
+    with browser_session(config, force_headed=True) as (_, page):
+        goto_page(page, WRITER_BOOKS_URL)
+        if is_logged_in(page):
+            print("已检测到有效的番茄作家后台登录态。")
+            return 0
+        print("请在打开的浏览器中完成扫码登录。")
+        input("登录并进入作家后台后，按 Enter 验证……")
+        if not is_logged_in(page):
+            goto_page(page, WRITER_BOOKS_URL)
+        if not is_logged_in(page):
+            raise SyncError("仍未检测到登录成功。")
+        print("登录状态已保存在专用浏览器配置目录。")
+    return 0
+
+
+def command_check(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    with browser_session(config) as (_, page):
+        goto_page(page, manage_url(config))
+        if not is_logged_in(page):
+            raise SyncError("请先运行 login，登录后重新检查书号。")
+        url = urllib.parse.urlsplit(page.url)
+        wanted = f"/main/writer/chapter-manage/{config['book_id']}"
+        if urllib.parse.unquote(url.path).split("&", 1)[0].rstrip("/") != wanted:
+            raise SyncError("浏览器没有进入该书号的章节管理页。")
+        labels = page.locator("body").inner_text(timeout=10_000)
+        if "章节" not in labels or config["book_name"] not in labels:
+            raise SyncError("章节管理页未显示配置的作品名。请核对书号、书名及账号权限。")
+        print(f"已打开《{config['book_name']}》的章节管理页。")
+    return 0
+
+
+def selected_actionable_changes(
+    args: argparse.Namespace, config: dict[str, Any]
+) -> tuple[Path, list[Change]]:
+    root, _, changes = calculate_changes(
+        config, include_all=bool(getattr(args, "force_current", False))
+    )
+    chapters_arg = getattr(args, "chapters", None)
+    from_chapter = getattr(args, "from_chapter", None)
+    if chapters_arg and from_chapter is not None:
+        raise SyncError("--chapters 和 --from-chapter 不能同时使用。")
+    if from_chapter is not None:
+        if from_chapter <= 0:
+            raise SyncError("--from-chapter 必须大于 0。")
+        ignored_deleted = [
+            change.number
+            for change in changes
+            if change.number >= from_chapter and change.kind == "deleted"
+        ]
+        changes = [
+            change
+            for change in changes
+            if change.number >= from_chapter and change.chapter is not None
+        ]
+        if ignored_deleted:
+            print(
+                "按起始章同步时已忽略本地不存在的章节："
+                + ", ".join(map(str, ignored_deleted))
+                + "；不会删除番茄后台内容。"
+            )
+    else:
+        changes = filter_changes(changes, parse_chapter_selection(chapters_arg))
+    deleted = [change for change in changes if change.kind == "deleted"]
+    if deleted:
+        numbers = ", ".join(str(change.number) for change in deleted)
+        raise SyncError(f"检测到删除或重编号章节：{numbers}；拒绝自动操作后台。")
+    if not changes:
+        raise SyncError("没有可同步的章节。")
+    return root, changes
+
+
+def command_adopt(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    """核对作者手动上传的章节，并把完全一致的远端版本写入同步状态。"""
+    root, changes = selected_actionable_changes(args, config)
+    state = load_state(config)
+    print_plan(changes)
+    with browser_session(config) as (_, page):
+        for index, change in enumerate(changes, start=1):
+            chapter = change.chapter
+            assert chapter is not None
+            print(
+                f"\n[{index}/{len(changes)}] 核对手动同步的第{chapter.number}章"
+                f"《{chapter.title}》"
+            )
+            try:
+                editor = open_existing_editor(page, config, chapter, "1")
+            except ChapterNotFound:
+                row_text = verify_draft_exact(page, config, chapter)
+                remote_target = "draft"
+            else:
+                page = editor
+                verify_open_editor_exact(editor, config, chapter, "已发布章节")
+                _, row_text = find_chapter_row(
+                    editor,
+                    config,
+                    chapter.number,
+                    "1",
+                    announce_cache_hits=False,
+                )
+                remote_target = "published"
+            mark_success(config, state, root, chapter, row_text, remote_target)
+            print(
+                f"第{chapter.number}章远端标题和正文完全一致，"
+                f"已认领为手动同步（{remote_target}）。"
+            )
+
+    _, _, remaining = calculate_changes(config, include_all=False)
+    if not remaining:
+        mark_successful_commit(config, state, root)
+    print("\n认领完成；以上章节以后不会重复同步，除非本地正文再次发生变化。")
+    return 0
+
+
+def command_skip(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    """由作者明确确认后，把本地当前版本记为已处理，不读取或修改远端。"""
+    if not args.accept_current:
+        raise SyncError("skip 必须显式传入 --accept-current。")
+    selection = parse_chapter_selection(args.chapters)
+    if not selection:
+        raise SyncError("skip 必须用 --chapters 指定至少一章。")
+    root, current, _ = current_and_baseline(config)
+    missing = sorted(selection - set(current))
+    if missing:
+        raise SyncError("本地正文没有这些章节：" + ", ".join(map(str, missing)))
+    state = load_state(config)
+    for number in sorted(selection):
+        chapter = current[number]
+        state.setdefault("ignored_deleted_chapters", {}).pop(str(number), None)
+        state["chapters"][str(number)] = {
+            "title": chapter.title,
+            "hash": chapter.digest,
+            "characters": len(chapter.body),
+            "volume": None,
+            "verified_at": None,
+            "accepted_at": now_iso(),
+            "git_commit": git_commit(root),
+            "remote_row_text": "author accepted manual sync without remote verification",
+            "remote_target": "manual",
+        }
+        print(f"第{number}章已按作者确认标记为手动处理，后续同步将跳过。")
+    state["updated_at"] = now_iso()
+    save_json(config["state_file"], state)
+
+    _, _, remaining = calculate_changes(config, include_all=False)
+    if not remaining:
+        mark_successful_commit(config, state, root)
+    print("本地正文再次修改后，该章会重新进入待同步计划。")
+    return 0
+
+
+def command_accept_deleted(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    """确认本地删章并停止阻塞同步；不会删除番茄后台内容。"""
+    if not args.keep_remote:
+        raise SyncError("accept-deleted 必须显式传入 --keep-remote。")
+    selection = parse_chapter_selection(args.chapters)
+    if not selection:
+        raise SyncError("accept-deleted 必须用 --chapters 指定至少一章。")
+    root, current, baseline = current_and_baseline(config)
+    still_exists = sorted(selection & set(current))
+    if still_exists:
+        raise SyncError(
+            "这些章节仍存在于本地正文，不能确认删除："
+            + ", ".join(map(str, still_exists))
+        )
+    state = load_state(config)
+    ignored = state.setdefault("ignored_deleted_chapters", {})
+    for number in sorted(selection):
+        old = state["chapters"].pop(str(number), None)
+        previous = baseline.get(number)
+        ignored[str(number)] = {
+            "title": (old or {}).get("title")
+            or (previous.title if previous else "未知标题"),
+            "hash": (old or {}).get("hash")
+            or (previous.digest if previous else None),
+            "accepted_at": now_iso(),
+            "git_commit": git_commit(root),
+            "remote_action": "kept untouched",
+        }
+        print(
+            f"第{number}章已确认从本地删除；以后不会阻止一键同步，"
+            "番茄后台内容保持不变。"
+        )
+    state["updated_at"] = now_iso()
+    save_json(config["state_file"], state)
+    print("如果以后重新写入同章号，它会作为新增章节重新进入同步计划。")
+    return 0
+
+
+def command_fill(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    _, changes = selected_actionable_changes(args, config)
+    if len(changes) != 1:
+        raise SyncError("fill 每次只允许一章，请用 --chapters 指定单章。")
+    change = changes[0]
+    chapter = change.chapter
+    assert chapter is not None
+    # 未要求立即关闭时，fill 命令需要让作者看到页面并人工检查。
+    with browser_session(config, force_headed=not args.close_immediately) as (_, page):
+        editor_page, is_new, _ = open_editor_for_change(
+            page,
+            config,
+            change,
+            bool(args.allow_create_missing or config.get("create_missing_chapters")),
+            bool(
+                args.missing_to_draft
+                or (
+                    config.get("missing_chapters_to_draft")
+                    and not args.allow_create_missing
+                )
+            ),
+        )
+        fill_with_recovery(editor_page, chapter, is_new)
+        shot = screenshot(editor_page, config, chapter, "fill_only")
+        print(f"第{chapter.number}章已填写并通过回读校验，未点击“下一步”：{shot}")
+        if not args.close_immediately:
+            input("请人工检查浏览器；检查完成后按 Enter 关闭专用浏览器……")
+    return 0
+
+
+def command_draft(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    root, changes = selected_actionable_changes(args, config)
+    if len(changes) != 1:
+        raise SyncError("draft 每次只允许一章，请用 --chapters 指定单章。")
+    change = changes[0]
+    chapter = change.chapter
+    assert chapter is not None
+    with browser_session(config) as (_, page):
+        editor_page = open_draft_editor(page, config, chapter, args.reuse_blank)
+        fill_with_recovery(editor_page, chapter, True)
+        editor_shot = screenshot(editor_page, config, chapter, "draft_filled")
+        save_draft(editor_page, chapter)
+        row_text = verify_draft_exact(editor_page, config, chapter)
+        mark_success(config, load_state(config), root, chapter, row_text, "draft")
+        verification_shot = screenshot(editor_page, config, chapter, "draft_verified")
+        print(f"第{chapter.number}章已保存到草稿箱并验证：{row_text}")
+        print(f"编辑器截图：{editor_shot}")
+        print(f"服务器回读截图：{verification_shot}")
+    return 0
+
+
+def command_verify_draft(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    selection = parse_chapter_selection(args.chapters)
+    if not selection or len(selection) != 1:
+        raise SyncError("verify-draft 每次只允许指定一章。")
+    number = next(iter(selection))
+    chapters = read_manuscript(config["manuscript"])
+    if number not in chapters:
+        raise SyncError(f"本地正文没有第{number}章。")
+    chapter = chapters[number]
+    with browser_session(config) as (_, page):
+        row, row_text = find_chapter_row(page, config, number, "2")
+        box_shot = config["artifact_dir"] / f"chapter_{number}_draft_box.png"
+        box_shot.parent.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(box_shot), full_page=True)
+        verified_row_text = verify_draft_exact(page, config, chapter)
+        print(f"草稿箱记录：{row_text}")
+        print(f"章节号：{chapter.number}")
+        print(f"标题：{chapter.title}")
+        print(f"正文校验：一致（上传文本 {len(platform_body(chapter.body))} 字符）")
+        print(f"草稿箱截图：{box_shot}")
+        if verified_row_text != row_text:
+            print(f"复查时草稿箱记录已更新：{verified_row_text}")
+    return 0
+
+
+def command_apply(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    if not args.confirm_publish:
+        raise SyncError("真实提交必须显式传入 --confirm-publish。")
+    if config.get("ai_declaration") not in ("yes", "no"):
+        raise SyncError(
+            "apply 前必须在配置中将 ai_declaration 明确设为 yes 或 no，脚本不会替作者猜测。"
+        )
+    try:
+        root, changes = selected_actionable_changes(args, config)
+    except SyncError as exc:
+        if args.no_change_ok and str(exc) == "没有可同步的章节。":
+            print("没有检测到需要同步的章节。")
+            return 0
+        raise
+    limit = int(config["max_apply_chapters"])
+    if len(changes) > limit and not args.allow_many:
+        raise SyncError(
+            f"本次有 {len(changes)} 章，超过安全上限 {limit}；复核后可传 --allow-many。"
+        )
+    state = load_state(config)
+    skipped_missing: list[int] = []
+    config["_published_lookup_cache_enabled"] = len(changes) > 1
+    if len(changes) == 1:
+        config.pop("_published_page_index", None)
+        config.pop("_published_chapter_locations", None)
+        print("单章同步：直接查找章节。")
+    print_plan(changes)
+    with browser_session(config) as (_, page):
+        for index, change in enumerate(changes, start=1):
+            chapter = change.chapter
+            assert chapter is not None
+            volume = volume_for_chapter(config, chapter.number)
+            volume_label = f"（{volume}）" if volume else ""
+            print(
+                f"\n[{index}/{len(changes)}] 处理第{chapter.number}章"
+                f"《{chapter.title}》{volume_label}"
+            )
+            try:
+                editor_page, is_new, remote_target = open_editor_for_change(
+                    page,
+                    config,
+                    change,
+                    bool(args.allow_create_missing or config.get("create_missing_chapters")),
+                    bool(
+                        args.missing_to_draft
+                        or (
+                            config.get("missing_chapters_to_draft")
+                            and not args.allow_create_missing
+                        )
+                    ),
+                )
+            except RemoteChapterMissing:
+                if not args.skip_missing:
+                    raise
+                skipped_missing.append(chapter.number)
+                print(f"第{chapter.number}章远端不存在，已跳过；没有创建或发布。")
+                continue
+            fill_with_recovery(editor_page, chapter, is_new)
+            screenshot(editor_page, config, chapter, "filled")
+            if remote_target == "draft":
+                save_draft(editor_page, chapter)
+                row_text = verify_draft_exact(editor_page, config, chapter)
+                screenshot(editor_page, config, chapter, "draft_verified")
+                mark_success(config, state, root, chapter, row_text, "draft")
+                print(f"第{chapter.number}章尚未发布，已同步到草稿箱并验证：{row_text}")
+            else:
+                row_text = submit_and_verify(
+                    editor_page,
+                    config,
+                    chapter,
+                    new_published=is_new,
+                )
+                mark_success(config, state, root, chapter, row_text, "published")
+                print(f"第{chapter.number}章已提交并核对列表状态：{row_text}")
+            page = editor_page
+            if index < len(changes):
+                time.sleep(1)
+    if skipped_missing:
+        print("已跳过远端缺失章节：" + ", ".join(map(str, skipped_missing)))
+        print("因存在未同步章节，本次不会推进完整同步 commit 基线。")
+    elif not calculate_changes(config)[2]:
+        mark_successful_commit(config, state, root)
+    return 0
+
+
+def command_install_hook(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    if not args.confirm_publish:
+        raise SyncError("启用提交后自动同步必须显式传入 --confirm-publish。")
+    if config.get("ai_declaration") not in ("yes", "no"):
+        raise SyncError("安装自动提交 hook 前，必须先配置 ai_declaration=yes 或 no。")
+    root, _, _ = current_and_baseline(config)
+    hook = root / run_git(["rev-parse", "--git-path", "hooks/post-commit"], root).stdout.strip()
+    marker = "# fanqie-sync-hook"
+    if hook.exists() and marker not in hook.read_text(encoding="utf-8", errors="replace"):
+        raise SyncError(f"已有非本工具的 post-commit hook，拒绝覆盖：{hook}")
+    python = shlex.quote(Path(sys.executable).as_posix())
+    script = shlex.quote(Path(__file__).resolve().as_posix())
+    settings = shlex.quote(config["_config_path"].as_posix())
+    log = config["state_file"].parent / "hook.log"
+    logs_dir = shlex.quote(log.parent.as_posix())
+    log_path = shlex.quote(log.as_posix())
+    hook_content = f"""#!/bin/sh
+{marker}
+mkdir -p {logs_dir}
+{python} {script} --config {settings} hook-sync >> {log_path} 2>&1
+exit 0
+"""
+    state = load_state(config)
+    state["hook_installed_at"] = now_iso()
+    save_json(config["state_file"], state)
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text(hook_content, encoding="utf-8", newline="\n")
+    if os.name != "nt":
+        hook.chmod(hook.stat().st_mode | 0o100)
+    print(f"已安装自动同步 hook：{hook}")
+    print("以后每次提交后会自动运行 hook-sync；失败记录写入 .fanqie-sync/hook.log。")
+    return 0
+
+
+def command_hook_sync(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    if not load_state(config).get("hook_installed_at"):
+        raise SyncError("请先使用 install-hook 明确启用自动同步。")
+    if config.get("ai_declaration") not in ("yes", "no"):
+        raise SyncError("hook-sync 需要 ai_declaration=yes 或 no。")
+    root, _, changes = calculate_changes(config, include_all=False)
+    deleted = [change for change in changes if change.kind == "deleted"]
+    if deleted:
+        numbers = ", ".join(str(change.number) for change in deleted)
+        raise SyncError(f"自动同步检测到删除/重编号章节：{numbers}；已停止。")
+    if not changes:
+        state = load_state(config)
+        mark_successful_commit(config, state, root)
+        print("本次提交没有正文章节变化。")
+        return 0
+    namespace = argparse.Namespace(
+        chapters=None,
+        confirm_publish=True,
+        allow_many=False,
+        allow_create_missing=bool(config.get("create_missing_chapters")),
+        force_current=False,
+        skip_missing=False,
+        no_change_ok=True,
+        missing_to_draft=bool(config.get("missing_chapters_to_draft", True)),
+    )
+    return command_apply(namespace, config)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="将 Git/哈希检测到的章节变化同步到番茄作家后台。")
+    parser.add_argument(
+        "--config", type=Path, help="逐书配置路径，默认从当前目录向上查找"
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    plan = subparsers.add_parser("plan", help="只计算并输出同步计划，不访问番茄")
+    plan.add_argument("--chapters", help="仅选择章节，例如 1,3,5-8")
+    plan.add_argument("--all", action="store_true", help="把当前所有章节列入计划")
+    plan.add_argument("--no-write", action="store_true", help="仅输出，不保存计划文件")
+
+    baseline = subparsers.add_parser("baseline", help="将当前正文标记成本地同步基线，不访问番茄")
+    baseline.add_argument("--accept-current", action="store_true", help="确认把当前所有章节写入状态")
+
+    subparsers.add_parser("login", help="打开专用浏览器，人工登录并保存会话")
+    subparsers.add_parser("check", help="只读核对配置书号的章节管理页")
+
+    adopt = subparsers.add_parser(
+        "adopt", help="核对并认领作者已手动同步的章节，不修改番茄后台"
+    )
+    adopt.add_argument("--chapters", required=True, help="指定章节，例如 59,60-62")
+
+    skip = subparsers.add_parser(
+        "skip", help="信任作者的手动处理结果，把本地当前版本标为已同步"
+    )
+    skip.add_argument("--chapters", required=True, help="指定章节，例如 59,60-62")
+    skip.add_argument(
+        "--accept-current",
+        action="store_true",
+        help="确认不校验远端，直接接受本地当前版本为同步基线",
+    )
+
+    accept_deleted = subparsers.add_parser(
+        "accept-deleted", help="确认本地删章，不再阻止同步；远端保持不变"
+    )
+    accept_deleted.add_argument("--chapters", required=True, help="指定已删除章节，例如 70")
+    accept_deleted.add_argument(
+        "--keep-remote",
+        action="store_true",
+        help="确认脚本不删除番茄后台对应章节或草稿",
+    )
+
+    fill = subparsers.add_parser("fill", help="只填写一章并回读校验，不进入提交链路")
+    fill.add_argument("--chapters", help="必须最终只选中一章，例如 12")
+    fill.add_argument("--close-immediately", action="store_true", help="填充后立即关闭浏览器")
+    fill.add_argument(
+        "--force-current",
+        action="store_true",
+        help="即使相对同步基线未变化，也强制使用当前本地章节",
+    )
+    fill.add_argument(
+        "--allow-create-missing",
+        action="store_true",
+        help="远端和草稿均不存在时，允许按新章节打开编辑器",
+    )
+    fill.add_argument(
+        "--missing-to-draft",
+        action="store_true",
+        help="未发布章节写入草稿箱；同章草稿存在时覆盖",
+    )
+
+    draft = subparsers.add_parser("draft", help="把一章写入草稿箱并回到列表验证，不发布")
+    draft.add_argument("--chapters", required=True, help="只允许指定一章，例如 58")
+    draft.add_argument(
+        "--reuse-blank",
+        action="store_true",
+        help="优先复用草稿箱中的一篇“未命名草稿”",
+    )
+
+    verify_draft = subparsers.add_parser(
+        "verify-draft", help="只读回读草稿标题和正文，与本地章节逐字比较"
+    )
+    verify_draft.add_argument("--chapters", required=True, help="只允许指定一章，例如 58")
+
+    apply = subparsers.add_parser("apply", help="提交所有选中变更并回到管理页验证")
+    apply.add_argument("--chapters", help="仅选择章节，例如 1,3,5-8")
+    apply.add_argument(
+        "--from-chapter",
+        type=int,
+        help="只同步当前正文中从该章起实际存在的变更，忽略缺失章且不删除远端",
+    )
+    apply.add_argument("--confirm-publish", action="store_true", help="明确授权点击确认发布")
+    apply.add_argument("--allow-many", action="store_true", help="允许超过配置中的单次章节上限")
+    apply.add_argument(
+        "--force-current",
+        action="store_true",
+        help="即使相对同步基线未变化，也强制覆盖指定远端章节",
+    )
+    apply.add_argument(
+        "--allow-create-missing",
+        action="store_true",
+        help="远端和草稿均不存在时，允许按新章节创建并提交",
+    )
+    apply.add_argument(
+        "--missing-to-draft",
+        action="store_true",
+        help="未发布章节写入草稿箱；同章草稿存在时覆盖，不发布",
+    )
+    apply.add_argument(
+        "--skip-missing",
+        action="store_true",
+        help="远端和草稿均不存在时跳过，不创建、不发布",
+    )
+    apply.add_argument(
+        "--no-change-ok",
+        action="store_true",
+        help="没有变更时以成功状态退出，适合双击脚本",
+    )
+
+    hook = subparsers.add_parser("install-hook", help="安装可选的 Git post-commit 自动同步 hook")
+    hook.add_argument("--confirm-publish", action="store_true", help="允许此后的 Git 提交触发同步")
+    subparsers.add_parser("hook-sync", help="供 post-commit hook 调用的内部同步入口")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        config = load_config(args.config or find_config())
+        if args.command not in ("plan", "login") and not config["book_id"]:
+            raise SyncError("请先填写本书配置中的 book_id。plan 和 login 可在绑定前使用。")
+        commands = {
+            "plan": command_plan,
+            "baseline": command_baseline,
+            "login": command_login,
+            "check": command_check,
+            "adopt": command_adopt,
+            "skip": command_skip,
+            "accept-deleted": command_accept_deleted,
+            "fill": command_fill,
+            "draft": command_draft,
+            "verify-draft": command_verify_draft,
+            "apply": command_apply,
+            "install-hook": command_install_hook,
+            "hook-sync": command_hook_sync,
+        }
+        command = commands[args.command]
+        if args.command == "plan" and args.no_write:
+            return command(args, config)
+        with exclusive_lock(config["state_file"].parent / "sync.lock"):
+            return command(args, config)
+    except (SyncError, TypeError, ValueError, OSError) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

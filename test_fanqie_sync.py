@@ -1,0 +1,492 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import fanqie_sync
+
+
+SAMPLE = """书名：测试
+
+==========第1章 第一章==========
+
+第一段。
+
+第二段。
+
+==========第2章 第二章==========
+
+另一章。
+"""
+
+
+class ChapterParserTests(unittest.TestCase):
+    def test_parse_equal_wrapped_headings(self):
+        chapters = fanqie_sync.parse_chapters(SAMPLE)
+        self.assertEqual([1, 2], list(chapters))
+        self.assertEqual("第一章", chapters[1].title)
+        self.assertEqual("第一段。\n\n第二段。", chapters[1].body)
+        self.assertEqual("另一章。", chapters[2].body)
+
+    def test_digest_normalizes_line_endings_and_trailing_spaces(self):
+        left = fanqie_sync.chapter_digest("标题", "甲\r\n\r\n乙  \r\n")
+        right = fanqie_sync.chapter_digest("标题", "甲\n\n乙")
+        self.assertEqual(left, right)
+
+    def test_platform_body_removes_all_blank_lines(self):
+        self.assertEqual(
+            "第一段。\n第二段。\n第三段。",
+            fanqie_sync.platform_body("第一段。\n\n第二段。\n   \n第三段。\n"),
+        )
+
+    def test_duplicate_chapter_number_is_rejected(self):
+        text = "第1章 甲\n正文\n第1章 乙\n正文"
+        with self.assertRaises(fanqie_sync.SyncError):
+            fanqie_sync.parse_chapters(text)
+
+    def test_chapter_selection(self):
+        self.assertEqual({1, 3, 5, 6, 7}, fanqie_sync.parse_chapter_selection("1,3,5-7"))
+
+    def test_volume_rules_use_latest_matching_boundary(self):
+        config = {
+            "volume_rules": [
+                {"start_chapter": 1, "volume": "第一卷"},
+                {"start_chapter": 60, "volume": "第二卷"},
+            ]
+        }
+        self.assertEqual("第一卷", fanqie_sync.volume_for_chapter(config, 59))
+        self.assertEqual("第二卷", fanqie_sync.volume_for_chapter(config, 60))
+        self.assertEqual("第二卷", fanqie_sync.volume_for_chapter(config, 99))
+
+    def test_split_chapter_uses_only_first_heading(self):
+        text = "\ufeff第12章 测试章(图)\r\n正文。\r\n\r\n第3章 引用内容\r\n后文。"
+        chapters = fanqie_sync.parse_chapter_directory([("第012章 测试章(图).txt", text)], "示例")
+        self.assertEqual(list(chapters), [12])
+        self.assertEqual(chapters[12].title, "测试章(图)")
+        self.assertEqual(chapters[12].body, "正文。\n\n第3章 引用内容\n后文。")
+
+    def test_split_chapter_rejects_wrong_number_and_duplicates(self):
+        with self.assertRaisesRegex(fanqie_sync.SyncError, "文件名与章首章号不符"):
+            fanqie_sync.parse_chapter_directory([("第002章.txt", "第1章 标题\n正文")], "示例")
+        files = [("甲.txt", "第1章 甲\n正文"), ("乙.txt", "第1章 乙\n正文")]
+        with self.assertRaisesRegex(fanqie_sync.SyncError, "重复第1章"):
+            fanqie_sync.parse_chapter_directory(files, "示例")
+
+    def test_first_run_with_no_baseline_cannot_inherit_an_old_git_state(self):
+        chapter = fanqie_sync.parse_chapters("第1章 标题\n正文")[1]
+        state = {"chapters": {}, "last_successful_git_commit": "old-git-marker"}
+        config = {"baseline_ref": None}
+        with mock.patch.object(fanqie_sync, "load_state", return_value=state), mock.patch.object(
+            fanqie_sync, "current_and_baseline", return_value=(Path("."), {1: chapter}, {})
+        ) as load:
+            _, _, changes = fanqie_sync.calculate_changes(config)
+        self.assertIsNone(load.call_args.args[0]["baseline_ref"])
+        self.assertEqual(changes[0].compared_against, "no-baseline")
+
+    def test_local_override_preserves_shared_browser_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = root / fanqie_sync.CONFIG_NAME
+            fanqie_sync.save_json(settings, {
+                "book_name": "示例书", "manuscript": "正文", "browser": {"headless": True},
+            })
+            fanqie_sync.save_json(root / "fanqie_sync_config.local.json", {
+                "book_id": "123", "browser": {"channel": "chrome"},
+            })
+            config = fanqie_sync.load_config(settings)
+            self.assertEqual(config["manuscript"], root / "正文")
+            self.assertEqual(config["book_id"], "123")
+            self.assertTrue(config["browser"]["headless"])
+            self.assertEqual(config["browser"]["channel"], "chrome")
+
+    def test_chapter_page_index_is_separate_per_volume(self):
+        config = {}
+        fanqie_sync.remember_chapter_pages(config, "第一卷", 4, [1, 2, 3])
+        fanqie_sync.remember_chapter_pages(config, "第二卷", 2, [60, 61])
+        self.assertEqual(
+            4, fanqie_sync.cached_chapter_page(config, "第一卷", 2)
+        )
+        self.assertEqual(
+            2, fanqie_sync.cached_chapter_page(config, "第二卷", 60)
+        )
+        self.assertIsNone(
+            fanqie_sync.cached_chapter_page(config, "第一卷", 60)
+        )
+        self.assertEqual(
+            ("第二卷", 2), fanqie_sync.cached_chapter_location(config, 60)
+        )
+
+    def test_disabled_page_cache_does_not_record_locations(self):
+        config = {"_published_lookup_cache_enabled": False}
+        fanqie_sync.remember_chapter_pages(config, "第二卷", 2, [60, 61])
+        self.assertNotIn("_published_page_index", config)
+        self.assertNotIn("_published_chapter_locations", config)
+
+    def test_cached_chapter_page_is_opened_without_scanning_prior_pages(self):
+        config = {"max_manage_pages": 30}
+        fanqie_sync.remember_chapter_pages(config, "第一卷", 4, [20])
+        found = (object(), "第20章 测试")
+        with mock.patch.object(
+            fanqie_sync, "goto_manage_page_number", return_value=True
+        ) as goto_page_number, mock.patch.object(
+            fanqie_sync, "index_and_find_on_current_page", return_value=found
+        ), mock.patch.object(
+            fanqie_sync,
+            "click_next_manage_page",
+            side_effect=AssertionError("命中页码缓存后不应逐页扫描"),
+        ):
+            result = fanqie_sync.scan_current_volume_pages(
+                object(),
+                config,
+                20,
+                volume="第一卷",
+                use_page_cache=True,
+            )
+        self.assertEqual(found, result)
+        goto_page_number.assert_called_once_with(mock.ANY, 4)
+
+    def test_global_chapter_location_skips_unrelated_volumes(self):
+        config = {
+            "book_id": "1",
+            "book_name": "测试",
+            "volume_rules": [],
+            "max_manage_pages": 30,
+        }
+        fanqie_sync.remember_chapter_pages(config, "第二卷", 4, [67])
+        found = (object(), "第67章 测试")
+        with mock.patch.object(fanqie_sync, "goto_page"), mock.patch.object(
+            fanqie_sync, "is_logged_in", return_value=True
+        ), mock.patch.object(fanqie_sync, "dismiss_guides"), mock.patch.object(
+            fanqie_sync, "list_manage_volumes", return_value=["第一卷", "第二卷"]
+        ), mock.patch.object(
+            fanqie_sync, "select_manage_volume"
+        ) as select_volume, mock.patch.object(
+            fanqie_sync, "scan_current_volume_pages", return_value=found
+        ) as scan_pages, mock.patch("builtins.print") as print_line:
+            result = fanqie_sync.find_chapter_row(object(), config, 67, "1")
+        self.assertEqual(found, result)
+        print_line.assert_called_once_with(
+            "章节索引命中：第67章位于第二卷第4页，直接跳转。"
+        )
+        select_volume.assert_called_once_with(mock.ANY, "第二卷")
+        scan_pages.assert_called_once_with(
+            mock.ANY,
+            config,
+            67,
+            volume="第二卷",
+            use_page_cache=True,
+            announce_cache_hit=False,
+        )
+
+    def test_post_submit_lookup_can_silence_cache_hit_messages(self):
+        config = {
+            "book_id": "1",
+            "book_name": "测试",
+            "volume_rules": [],
+            "max_manage_pages": 30,
+        }
+        fanqie_sync.remember_chapter_pages(config, "第二卷", 4, [67])
+        found = (object(), "第67章 测试")
+        with mock.patch.object(fanqie_sync, "goto_page"), mock.patch.object(
+            fanqie_sync, "is_logged_in", return_value=True
+        ), mock.patch.object(fanqie_sync, "dismiss_guides"), mock.patch.object(
+            fanqie_sync, "list_manage_volumes", return_value=["第一卷", "第二卷"]
+        ), mock.patch.object(
+            fanqie_sync, "select_manage_volume"
+        ), mock.patch.object(
+            fanqie_sync, "scan_current_volume_pages", return_value=found
+        ) as scan_pages, mock.patch("builtins.print") as print_line:
+            result = fanqie_sync.find_chapter_row(
+                object(), config, 67, "1", announce_cache_hits=False
+            )
+        self.assertEqual(found, result)
+        print_line.assert_not_called()
+        scan_pages.assert_called_once_with(
+            mock.ANY,
+            config,
+            67,
+            volume="第二卷",
+            use_page_cache=True,
+            announce_cache_hit=False,
+        )
+
+    def test_single_chapter_lookup_ignores_existing_location_index(self):
+        config = {
+            "book_id": "1",
+            "book_name": "测试",
+            "volume_rules": [],
+            "max_manage_pages": 30,
+            "_published_lookup_cache_enabled": False,
+            "_published_chapter_locations": {
+                "20": {"volume": "第二卷", "page": 4}
+            },
+        }
+        found = (object(), "第20章 测试")
+        with mock.patch.object(fanqie_sync, "goto_page"), mock.patch.object(
+            fanqie_sync, "is_logged_in", return_value=True
+        ), mock.patch.object(fanqie_sync, "dismiss_guides"), mock.patch.object(
+            fanqie_sync, "list_manage_volumes", return_value=["第一卷", "第二卷"]
+        ), mock.patch.object(
+            fanqie_sync, "select_manage_volume"
+        ) as select_volume, mock.patch.object(
+            fanqie_sync, "scan_current_volume_pages", return_value=found
+        ) as scan_pages:
+            result = fanqie_sync.find_chapter_row(object(), config, 20, "1")
+        self.assertEqual(found, result)
+        select_volume.assert_called_once_with(mock.ANY, "第一卷")
+        scan_pages.assert_called_once_with(
+            mock.ANY,
+            config,
+            20,
+            volume="第一卷",
+            use_page_cache=False,
+            announce_cache_hit=True,
+        )
+
+    def test_pagination_limit_cannot_be_reported_as_a_missing_chapter(self):
+        with mock.patch.object(fanqie_sync, "current_manage_page_number", return_value=1), mock.patch.object(
+            fanqie_sync, "chapter_row_on_current_page", return_value=None
+        ), mock.patch.object(fanqie_sync, "click_next_manage_page", return_value=True):
+            with self.assertRaisesRegex(fanqie_sync.SyncError, "达到 max_manage_pages"):
+                fanqie_sync.scan_current_volume_pages(object(), {"max_manage_pages": 1}, 67)
+
+    def test_existing_draft_on_later_page_is_reopened(self):
+        page, row, link = mock.Mock(), mock.Mock(), mock.Mock()
+        page.url = "https://fanqienovel.com/main/writer/chapter-manage/1?type=2"
+        link.get_attribute.return_value = "/main/writer/1/publish/2?enter_from=modifydraft"
+        chapter = fanqie_sync.parse_chapters("第75章 测试\n正文")[75]
+        config = {"book_id": "1", "book_name": "示例"}
+        with mock.patch.object(fanqie_sync, "goto_page") as goto, mock.patch.object(
+            fanqie_sync, "scan_current_volume_pages", return_value=(row, "第75章 测试")
+        ) as scan, mock.patch.object(fanqie_sync, "dismiss_guides"), mock.patch.object(
+            fanqie_sync, "continue_latest_draft"
+        ), mock.patch.object(fanqie_sync, "visible_locator", return_value=link):
+            self.assertIs(fanqie_sync.open_draft_editor(page, config, chapter), page)
+        scan.assert_called_once_with(page, config, 75)
+        goto.assert_called_with(page, "https://fanqienovel.com/main/writer/1/publish/2?enter_from=modifydraft")
+
+    def test_accepted_local_deletion_is_not_reported_again(self):
+        previous = fanqie_sync.Chapter(70, "旧章", "正文", 0, 0, "old")
+        state = {
+            "chapters": {},
+            "ignored_deleted_chapters": {"70": {"accepted_at": "now"}},
+        }
+        config = {"baseline_ref": "HEAD"}
+        with mock.patch.object(fanqie_sync, "load_state", return_value=state), mock.patch.object(
+            fanqie_sync,
+            "current_and_baseline",
+            return_value=(Path("."), {}, {70: previous}),
+        ):
+            _, _, changes = fanqie_sync.calculate_changes(config)
+        self.assertEqual([], changes)
+
+    def test_reintroduced_accepted_chapter_becomes_added(self):
+        previous = fanqie_sync.Chapter(70, "旧章", "正文", 0, 0, "old")
+        current = fanqie_sync.Chapter(70, "新章", "新正文", 0, 0, "new")
+        state = {
+            "chapters": {},
+            "ignored_deleted_chapters": {"70": {"accepted_at": "now"}},
+        }
+        config = {"baseline_ref": "HEAD"}
+        with mock.patch.object(fanqie_sync, "load_state", return_value=state), mock.patch.object(
+            fanqie_sync,
+            "current_and_baseline",
+            return_value=(Path("."), {70: current}, {70: previous}),
+        ):
+            _, _, changes = fanqie_sync.calculate_changes(config)
+        self.assertEqual([(70, "added")], [(item.number, item.kind) for item in changes])
+
+    def test_non_chapter_content_warning_is_a_known_publish_dialog(self):
+        text = (
+            "提示 非章节内容请使用‘作者有话说’功能，"
+            "章末附带无关内容可能会影响章节审核结果。是否确定提交？"
+        )
+        self.assertTrue(fanqie_sync.is_intermediate_publish_dialog(text))
+        self.assertFalse(fanqie_sync.is_intermediate_publish_dialog("是否删除章节？"))
+
+    def test_save_draft_returns_after_short_request_dispatch_wait(self):
+        page = mock.Mock()
+        button = mock.Mock()
+        button.is_enabled.return_value = True
+        page.locator.return_value.inner_text.return_value = ""
+        chapter = fanqie_sync.Chapter(67, "测试", "正文", 0, 0, "hash")
+        with mock.patch.object(
+            fanqie_sync, "visible_locator", return_value=button
+        ), mock.patch.object(
+            fanqie_sync, "draft_save_in_progress", return_value=False
+        ):
+            fanqie_sync.save_draft(page, chapter)
+        button.wait_for.assert_called_once_with(state="visible", timeout=10_000)
+        button.click.assert_called_once_with()
+        page.wait_for_timeout.assert_called_once_with(800)
+
+    def test_save_draft_still_rejects_an_explicit_failure(self):
+        page = mock.Mock()
+        button = mock.Mock()
+        button.is_enabled.return_value = True
+        page.locator.return_value.inner_text.return_value = "保存失败"
+        chapter = fanqie_sync.Chapter(67, "测试", "正文", 0, 0, "hash")
+        with mock.patch.object(
+            fanqie_sync, "visible_locator", return_value=button
+        ), mock.patch.object(
+            fanqie_sync, "draft_save_in_progress", return_value=False
+        ), self.assertRaisesRegex(fanqie_sync.SyncError, "草稿保存失败"):
+            fanqie_sync.save_draft(page, chapter)
+
+    def test_new_draft_waits_for_active_autosave_before_leaving_editor(self):
+        page = mock.Mock()
+        button = mock.Mock()
+        button.is_enabled.return_value = False
+        page.locator.return_value.inner_text.return_value = ""
+        chapter = fanqie_sync.Chapter(75, "测试", "正文", 0, 0, "hash")
+        with mock.patch.object(
+            fanqie_sync, "visible_locator", return_value=button
+        ), mock.patch.object(
+            fanqie_sync, "draft_save_in_progress", return_value=True
+        ), mock.patch.object(
+            fanqie_sync, "wait_for_draft_save_idle", return_value=True
+        ) as wait_idle:
+            fanqie_sync.save_draft(page, chapter)
+        button.click.assert_not_called()
+        wait_idle.assert_called_once_with(page)
+
+    def test_new_draft_navigation_must_reach_a_real_newdraft_editor(self):
+        page = mock.Mock()
+        page.url = (
+            "https://fanqienovel.com/main/writer/1/publish/2"
+            "?enter_from=newdraft"
+        )
+        chapter = fanqie_sync.Chapter(75, "测试", "正文", 0, 0, "hash")
+        with mock.patch.object(fanqie_sync, "main_editor") as editor:
+            fanqie_sync.assert_new_draft_editor_opened(page, chapter)
+        editor.assert_called_once_with(page)
+
+    def test_new_draft_navigation_rejects_a_manage_page(self):
+        page = mock.Mock()
+        page.url = "https://fanqienovel.com/main/writer/chapter-manage/1?type=2"
+        chapter = fanqie_sync.Chapter(75, "测试", "正文", 0, 0, "hash")
+        with self.assertRaisesRegex(
+            fanqie_sync.SyncError, "没有进入新草稿编辑器"
+        ):
+            fanqie_sync.assert_new_draft_editor_opened(page, chapter)
+
+    def test_saved_draft_is_verified_by_reloading_current_editor_id(self):
+        page = mock.Mock()
+        page.url = (
+            "https://fanqienovel.com/main/writer/1/publish/2"
+            "?enter_from=newdraft"
+        )
+        chapter = fanqie_sync.Chapter(75, "测试", "正文", 0, 0, "hash")
+        with mock.patch.object(fanqie_sync, "goto_page") as goto, mock.patch.object(
+            fanqie_sync, "verify_open_editor_exact"
+        ) as verify_editor, mock.patch.object(
+            fanqie_sync,
+            "find_saved_draft_row",
+            side_effect=AssertionError("有当前草稿ID时不应退出到列表查找"),
+        ), mock.patch("builtins.print") as print_line:
+            row_text = fanqie_sync.verify_draft_exact(page, {}, chapter)
+        goto.assert_called_once_with(page, page.url)
+        verify_editor.assert_called_once_with(page, {}, chapter, "草稿")
+        print_line.assert_called_once_with("正在从服务器原地回读第75章草稿。")
+        self.assertEqual(
+            "第75章 测试 草稿（服务器原地回读已验证）", row_text
+        )
+
+    def test_draft_manage_page_still_uses_list_verification_fallback(self):
+        page = mock.Mock()
+        page.url = "https://fanqienovel.com/main/writer/chapter-manage/1?type=2"
+        chapter = fanqie_sync.Chapter(75, "测试", "正文", 0, 0, "hash")
+        row = mock.Mock()
+        link = mock.Mock()
+        link.get_attribute.return_value = "/main/writer/1/publish/2?enter_from=modifydraft"
+        with mock.patch.object(
+            fanqie_sync, "find_saved_draft_row", return_value=(row, "第75章 测试")
+        ), mock.patch.object(
+            fanqie_sync, "visible_locator", return_value=link
+        ), mock.patch.object(
+            fanqie_sync, "goto_page"
+        ), mock.patch.object(
+            fanqie_sync, "continue_latest_draft"
+        ), mock.patch.object(
+            fanqie_sync, "verify_open_editor_exact"
+        ):
+            row_text = fanqie_sync.verify_draft_exact(page, {}, chapter)
+        self.assertEqual("第75章 测试", row_text)
+
+    def test_new_draft_verification_retries_until_server_lists_it(self):
+        page = mock.Mock()
+        chapter = fanqie_sync.Chapter(75, "测试", "正文", 0, 0, "hash")
+        found = (object(), "第75章 测试")
+        with mock.patch.object(
+            fanqie_sync,
+            "find_chapter_row",
+            side_effect=[fanqie_sync.ChapterNotFound("尚未出现"), found],
+        ) as find_row, mock.patch("builtins.print") as print_line:
+            result = fanqie_sync.find_saved_draft_row(page, {}, chapter)
+        self.assertEqual(found, result)
+        self.assertEqual(2, find_row.call_count)
+        page.wait_for_timeout.assert_called_once_with(700)
+        print_line.assert_called_once_with(
+            "服务器草稿列表暂未出现第75章，0.7秒后重试。"
+        )
+
+    def test_new_draft_verification_stops_after_short_retry_window(self):
+        page = mock.Mock()
+        chapter = fanqie_sync.Chapter(75, "测试", "正文", 0, 0, "hash")
+        with mock.patch.object(
+            fanqie_sync,
+            "find_chapter_row",
+            side_effect=fanqie_sync.ChapterNotFound("尚未出现"),
+        ) as find_row, mock.patch("builtins.print"), self.assertRaisesRegex(
+            fanqie_sync.SyncError, "服务器草稿列表仍未出现第75章"
+        ):
+            fanqie_sync.find_saved_draft_row(page, {}, chapter)
+        self.assertEqual(4, find_row.call_count)
+        self.assertEqual(
+            [mock.call(700), mock.call(1400), mock.call(2400)],
+            page.wait_for_timeout.call_args_list,
+        )
+
+    def test_each_submission_requires_matching_title_and_status(self):
+        page, confirm = mock.Mock(), mock.Mock()
+        page.locator.return_value.inner_text.return_value = ""
+        chapter = fanqie_sync.parse_chapters("第3章 新标题\n正文")[3]
+        with mock.patch.object(fanqie_sync, "reach_final_modal"), mock.patch.object(
+            fanqie_sync, "set_ai_declaration"
+        ), mock.patch.object(fanqie_sync, "screenshot"), mock.patch.object(
+            fanqie_sync, "visible_locator", return_value=confirm
+        ), mock.patch.object(fanqie_sync, "visible_dialogs", return_value=[]), mock.patch.object(
+            fanqie_sync, "find_chapter_row", return_value=(object(), "第3章 旧标题 已发布")
+        ) as lookup:
+            with self.assertRaisesRegex(fanqie_sync.SyncError, "章节行不匹配"):
+                fanqie_sync.submit_and_verify(page, {}, chapter)
+            lookup.return_value = (object(), "第3章 新标题 修改审核中")
+            self.assertEqual(
+                fanqie_sync.submit_and_verify(page, {}, chapter), "第3章 新标题 修改审核中"
+            )
+        self.assertEqual(lookup.call_count, 2)
+
+    def test_locks_refuse_a_concurrent_owner_and_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lockfile = Path(directory) / "sync.lock"
+            with fanqie_sync.exclusive_lock(lockfile):
+                with self.assertRaisesRegex(fanqie_sync.SyncError, "正被占用"):
+                    with fanqie_sync.exclusive_lock(lockfile):
+                        self.fail("两次锁定不应同时成功")
+            with fanqie_sync.exclusive_lock(lockfile):
+                self.assertTrue(lockfile.is_file())
+
+    def test_atomic_json_roundtrip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            fanqie_sync.save_json(path, {"中文": True})
+            self.assertEqual({"中文": True}, fanqie_sync.load_json(path, {}))
+
+    def test_deleted_change_can_be_rendered_without_git_previous(self):
+        previous = fanqie_sync.Chapter(3, "旧章", "", 0, 0, "abc")
+        change = fanqie_sync.Change("deleted", 3, None, previous, "last-successful-sync")
+        self.assertEqual("旧章", change.as_dict()["title"])
+
+
+if __name__ == "__main__":
+    unittest.main()

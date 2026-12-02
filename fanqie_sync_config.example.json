@@ -1,0 +1,10 @@
+{
+  "book_id": "",
+  "book_name": "示例作品",
+  "manuscript": "章节",
+  "baseline_ref": null,
+  "max_apply_chapters": 10,
+  "ai_declaration": null,
+  "create_missing_chapters": false,
+  "missing_chapters_to_draft": true
+}

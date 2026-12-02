@@ -1,0 +1,11 @@
+/.fanqie-sync/
+/.playwright-cli/
+/.tmp/
+/.venv/
+/fanqie_sync_config.json
+/*.local.json
+.env
+.env.*
+__pycache__/
+*.py[cod]
+*.log
