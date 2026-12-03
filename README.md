@@ -13,7 +13,7 @@ Copy-Item -LiteralPath 'fanqie-sync-tools/fanqie_sync_config.example.json' -Dest
 
 - `manuscript` 指向整本 TXT 或专用章节目录。路径相对配置文件。整本稿用「第N章 标题」切章。分章稿取每个 TXT 的首个非空行作为章首，其后的内容全部归入该章。前导零可用于文件名排序，章号冲突或空正文会停止计划。上传使用章名和正文文本，段落之间的空白行会省略。
 - `book_name` 填后台书名，`book_id` 填数字书号。可在作家工作台的作品设置查看书号。登录与本地预览可先进行。 [番茄作者帮助中心](https://fanqienovel.com/writer/zone/help/article?rank1=10019&rank2=10097&rank3=0)
-- 提交发布前按实际情况设置 `ai_declaration` 为 `yes` 或 `no`。可把逐机设置写在同目录的 `fanqie_sync_config.local.json`，其中同名设置优先。
+- 可把逐机设置写在同目录的 `fanqie_sync_config.local.json`，其中同名设置优先。
 - 在小说仓库的忽略规则中加入 `/.fanqie-sync/` 和 `/fanqie_sync_config.local.json`。默认情况下，浏览器登录态、同步状态、计划和截图都在本书的 `.fanqie-sync/`。
 
 从小说根目录执行以下命令。配置也可用 `--config` 指定。
@@ -35,6 +35,8 @@ Windows 默认使用专用 Edge 目录，可把 `browser.channel` 改为已安�
 
 以下以 `python fanqie-sync-tools/fanqie_sync.py` 为命令前缀。
 
+同步和稿件检测默认最多使用 3 个工作标签页，共用一次登录。每页处理各自的章节，回读确认后逐章保存进度。已有章节修订和已有草稿可并行。带章号的新建操作按章号依次处理。`sync`、`apply` 和稿件检测支持 `--jobs 1` 单页运行。也可在逐书配置中设置 `browser.parallel_pages`，支持 1 到 4 页。
+
 | 命令 | 操作 |
 | --- | --- |
 | `sync` | 登录后查阅后台目录，缺失章存草稿，有差异的已发布章提交修订 |
@@ -48,7 +50,9 @@ Windows 默认使用专用 Edge 目录，可把 `browser.channel` 改为已安�
 
 `apply` 默认最多处理 10 章，审完计划后可显式使用 `--allow-many`。发布新章还须显式允许创建。每章提交后均核对管理页的章名和状态，草稿按服务器内容回读。提交后若状态未能确认，先核对后台实际结果，再认领或重试。
 
-可选的 `install-hook --confirm-publish` 会配置 Git 提交后自动同步。适合已在本书验证过草稿、提交和 AI 声明的项目。普通接入使用命令行预览或手动同步。
+提交章节时，工具在最终确认弹窗自动将 AI 创作声明设为「否」。
+
+可选的 `install-hook --confirm-publish` 会配置 Git 提交后自动同步。适合已在本书验证过草稿和提交效果的项目。普通接入使用命令行预览或手动同步。
 
 ## 稿件风险检测
 
@@ -57,12 +61,12 @@ Windows 默认使用专用 Edge 目录，可把 `browser.channel` 改为已安�
 ```powershell
 python -B -X utf8 fanqie-sync-tools/fanqie_risk_check.py
 python -B -X utf8 fanqie-sync-tools/fanqie_risk_check.py --all --plan
-python -B -X utf8 fanqie-sync-tools/fanqie_risk_check.py --range 12-25
+python -B -X utf8 fanqie-sync-tools/fanqie_risk_check.py --range 12-25 --jobs 3
 python -B -X utf8 fanqie-sync-tools/fanqie_risk_check.py --chapters 3,8,19 --recheck
 python -B -X utf8 fanqie-sync-tools/fanqie_risk_check.py --report-only
 ```
 
-检测优先使用标题和正文都与本地一致的后台版本。如果后台暂无该版本，或本章检测次数已用完，程序会用仅供检测的临时草稿。每份临时稿在写入前登记，保存后从服务器回读，检测结束用书号、草稿 ID、标题及内容核对身份再回收。中断后会优先处理已登记的待回收草稿。账号级限制、无法核对的回执或临时稿身份变更会暂停本次操作。[番茄风险提示说明](https://fanqienovel.com/writer/zone/article/7553258797649625113)
+检测优先使用标题和正文都与本地一致的后台版本。如果后台暂无该版本，或本章检测次数已用完，程序会用仅供检测的临时草稿。每页在写入前分别登记临时稿，保存后从服务器回读，检测结束用书号、草稿 ID、标题及内容核对身份再回收。中断后会优先逐条回收登记的草稿。遇到平台批量错误时暂停派发，已经开始的章节完成后照常保存结果。[番茄风险提示说明](https://fanqienovel.com/writer/zone/article/7553258797649625113)
 
 默认从 `.fanqie-sync/risk-check/书号/report.md` 查看当前稿件的风险类型、番茄提示片段、本地完整段落及行号。位置重复时保留候选，无法定位时保留番茄的原提示。逐章成功结果和失败原因写入同目录的 `state.json`。成功复检会替换该章的上一份结果，已消失的风险从当期报告移除。旧版本、未检测及未完成的章节在报告内列为待检测。报告随运行更新，`--report-only` 可在本地稿件有变化后重新生成。
 

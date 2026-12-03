@@ -14,6 +14,19 @@ def reply(items):
 
 
 class RiskRecordTests(unittest.TestCase):
+    def test_old_state_retains_receipts_and_temporary_draft_when_upgraded(self):
+        draft = {"title": "稿件检测临时a123456789ab", "item_id": "200", "hash": "a" * 64}
+        older = {
+            "version": 1, "book_id": "100", "chapters": {"1": {"risks": [], "hash": "b" * 64}},
+            "failures": {"2": {"message": "连接中断"}}, "temporary_draft": draft,
+        }
+        with patch.object(sync, "load_json", return_value=older.copy()):
+            current = risk.load_risk_state(Path("state.json"), "100")
+        self.assertEqual(2, current["version"])
+        self.assertEqual(older["chapters"], current["chapters"])
+        self.assertEqual(older["failures"], current["failures"])
+        self.assertEqual({"legacy": draft}, current["temporary_drafts"])
+
     def test_only_confirmed_complete_reply_is_a_success(self):
         self.assertEqual(browser.decode_audit(reply([]))["risk_count"], 0)
         result = browser.decode_audit(reply([{"text": "甲说了一句。", "reasons": ["风险甲", "风险乙"]}]))
@@ -133,6 +146,20 @@ class RiskBrowserTests(unittest.TestCase):
         create.assert_called_once_with(self.chapter)
         self.assertIn("已发布编辑页仅提供智能纠错", result["via"])
 
+    def test_risk_check_reuses_catalog_id_for_existing_draft(self):
+        self.engine.catalog = browser.RiskCatalog(
+            rows={"2": [{"index": -1, "title": "第7章 示例", "item_id": "501"}]}
+        )
+        self.engine.page.get_by_text.return_value.first.is_visible.return_value = False
+        with (
+            patch.object(sync, "open_existing_editor") as open_editor,
+            patch.object(sync, "read_open_editor", return_value=(self.chapter.title, self.chapter.body, "7")),
+        ):
+            self.assertTrue(self.engine.open_matching_editor(self.chapter, "2"))
+        open_editor.assert_called_once_with(
+            self.engine.page, self.engine.config, self.chapter, "2", restore_draft=False, expected_item_id="501",
+        )
+
     def test_cleanup_needs_exact_item_id_title_and_unnumbered_draft(self):
         temp = browser.make_temp_chapter(self.chapter)
         record = {"title": temp.title, "item_id": "501", "hash": temp.digest}
@@ -152,6 +179,17 @@ class RiskBrowserTests(unittest.TestCase):
             self.engine.cleanup_pending()
         delete.assert_called_once_with("501", temp.title, temp.digest, label)
         self.assertIsNone(self.state["temporary_draft"])
+
+    def test_concurrent_cleanup_keeps_unconfirmed_journal_entry(self):
+        temp = browser.make_temp_chapter(self.chapter)
+        self.state["temporary_draft"] = {"title": temp.title, "item_id": "501", "hash": temp.digest}
+        with (patch.object(self.engine, "first_draft_page", return_value=[]),
+              patch.object(sync, "read_draft_catalog", return_value=[]),
+              patch.object(self.engine, "delete_temporary") as delete,
+              self.assertRaisesRegex(sync.SyncError, "保留待回收记录")):
+            self.engine.cleanup_pending(expect_present=True)
+        delete.assert_not_called()
+        self.assertEqual("501", self.state["temporary_draft"]["item_id"])
 
 
 if __name__ == "__main__":

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 import urllib.parse
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
+from threading import Lock
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -155,22 +156,36 @@ def make_temp_chapter(chapter: sync.Chapter) -> sync.Chapter:
     return replace(chapter, title=title, digest=sync.chapter_digest(title, chapter.body))
 
 
+@dataclass
+class RiskCatalog:
+    rows: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    known_ids: set[str] = field(default_factory=set)
+    lock: Any = field(default_factory=Lock)
+
+    def claim_new_draft(self, item_id: str) -> bool:
+        with self.lock:
+            if item_id in self.known_ids:
+                return False
+            self.known_ids.add(item_id)
+            return True
+
+
 class RiskBrowser:
     def __init__(self, page: Any, config: dict[str, Any], state: dict[str, Any],
-                 checkpoint: Callable[[], None]):
+                 checkpoint: Callable[[], None], catalog: RiskCatalog | None = None):
         self.page = page
         self.config = config
         self.state = state
         self.checkpoint = checkpoint
-        self.catalogs: dict[str, list[dict[str, Any]]] = {}
-        self.known_ids: set[str] = set()
+        self.catalog = catalog if catalog is not None else RiskCatalog()
 
     def load_catalogs(self) -> None:
-        self.catalogs = {
+        rows = {
             "1": sync.read_published_catalog(self.page, self.config),
             "2": sync.read_draft_catalog(self.page, self.config),
         }
-        self.known_ids = {str(row.get("item_id")) for rows in self.catalogs.values() for row in rows}
+        ids = {str(row.get("item_id")) for page_rows in rows.values() for row in page_rows}
+        self.catalog = RiskCatalog(rows, ids)
 
     def check(self, chapter: sync.Chapter) -> dict[str, Any]:
         reason = "待检版本与可用的后台章节不同"
@@ -191,26 +206,31 @@ class RiskBrowser:
             raise sync.SyncError("新建临时稿也没有可用的检测次数，本次批量检测暂停。") from exc
 
     def open_matching_editor(self, chapter: sync.Chapter, page_type: str) -> bool:
-        candidates = [row for row in self.catalogs[page_type]
+        candidates = [row for row in self.catalog.rows[page_type]
                       if sync.chapter_number_from_catalog(row) == chapter.number]
         if len(candidates) != 1:
             return False
         item_id = draft_item_id(candidates[0])
-        try:
-            row, description = sync.find_chapter_row(self.page, self.config, chapter.number, page_type)
-        except sync.ChapterNotFound:
-            return False
-        if re.search(r"不可编辑|禁止修改", description):
-            return False
-        link = sync.visible_locator(row.locator(f'a[href*="/publish/{item_id}/"]'))
-        if link is None:
-            return False
-        address = urllib.parse.urljoin(self.page.url, link.get_attribute("href") or "")
-        sync.assert_book_editor_url(address, self.config)
-        sync.goto_page(self.page, address)
-        if sync.editor_item_id(self.page, self.config) != item_id:
-            raise sync.SyncError("编辑器打开了与所选目录项不同的章节。")
-        sync.dismiss_guides(self.page)
+        if page_type == "2":
+            sync.open_existing_editor(
+                self.page, self.config, chapter, page_type, restore_draft=False, expected_item_id=item_id,
+            )
+        else:
+            try:
+                row, description = sync.find_chapter_row(self.page, self.config, chapter.number, page_type)
+            except sync.ChapterNotFound:
+                return False
+            if re.search(r"不可编辑|禁止修改", description):
+                return False
+            link = sync.visible_locator(row.locator(f'a[href*="/publish/{item_id}/"]'))
+            if link is None:
+                return False
+            address = urllib.parse.urljoin(self.page.url, link.get_attribute("href") or "")
+            sync.assert_book_editor_url(address, self.config)
+            sync.goto_page(self.page, address)
+            if sync.editor_item_id(self.page, self.config) != item_id:
+                raise sync.SyncError("编辑器打开了与所选目录项不同的章节。")
+            sync.dismiss_guides(self.page)
         if self.page.get_by_text(re.compile(r"有刚刚更新的(?:草稿|章节)")).first.is_visible():
             return False
         return sync.read_open_editor(self.page) == (
@@ -231,9 +251,9 @@ class RiskBrowser:
         item_id = sync.editor_item_id(self.page, self.config)
         sync.dismiss_guides(self.page)
         sync.assert_new_draft_editor_opened(self.page, temporary)
-        if item_id in self.known_ids or sync.read_open_editor(self.page) != ("", "", ""):
+        if (sync.read_open_editor(self.page) != ("", "", "")
+                or not self.catalog.claim_new_draft(item_id)):
             raise sync.SyncError("新建草稿没有返回可确认的全新空白编辑器。")
-        self.known_ids.add(item_id)
         record["item_id"] = item_id
         self.checkpoint()
         sync.fill_editor(self.page, temporary, is_new=False)
@@ -274,7 +294,7 @@ class RiskBrowser:
                 break
         raise sync.SyncError(f"草稿箱里找不到已验证的临时稿 ID {item_id}。")
 
-    def cleanup_pending(self) -> None:
+    def cleanup_pending(self, *, expect_present: bool = False) -> None:
         record = self.state.get("temporary_draft")
         if not record:
             return
@@ -294,6 +314,8 @@ class RiskBrowser:
             candidates = matching_rows(sync.read_draft_catalog(self.page, self.config))
         if len(candidates) > 1:
             raise sync.SyncError("草稿列表有多个相同身份的条目，无法确认临时稿。")
+        if not candidates and expect_present and item_id is not None:
+            raise sync.SyncError(f"并行检测中未能核对临时稿 {title}，保留待回收记录。")
         if candidates:
             row = candidates[0]
             if row.get("index") != -1 or row.get("title") not in {draft_display_title(title), EMPTY_DRAFT_TITLE}:

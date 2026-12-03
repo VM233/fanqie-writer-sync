@@ -4,7 +4,9 @@
   "manuscript": "章节",
   "baseline_ref": null,
   "max_apply_chapters": 10,
-  "ai_declaration": null,
+  "browser": {
+    "parallel_pages": 3
+  },
   "create_missing_chapters": false,
   "missing_chapters_to_draft": true
 }

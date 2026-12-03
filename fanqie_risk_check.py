@@ -8,6 +8,7 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Any, Callable
 
 import fanqie_sync as sync
@@ -112,14 +113,22 @@ def choose_targets(args: argparse.Namespace, numbers: set[int]) -> tuple[set[int
 
 
 def load_risk_state(path: Path, book_id: str) -> dict[str, Any]:
-    empty = {"version": 1, "book_id": book_id, "chapters": {}, "failures": {}, "temporary_draft": None}
+    empty = {"version": 2, "book_id": book_id, "chapters": {}, "failures": {}, "temporary_drafts": {}}
     state = sync.load_json(path, empty)
-    if (not isinstance(state, dict) or state.get("version") != 1 or state.get("book_id") != book_id
+    if (not isinstance(state, dict) or state.get("version") not in (1, 2) or state.get("book_id") != book_id
             or not isinstance(state.get("chapters"), dict) or not isinstance(state.get("failures"), dict)
             or not all(isinstance(row, dict) and isinstance(row.get("risks"), list)
                        for row in state["chapters"].values())
-            or not all(isinstance(row, dict) for row in state["failures"].values())
-            or (state.get("temporary_draft") is not None and not isinstance(state["temporary_draft"], dict))):
+            or not all(isinstance(row, dict) for row in state["failures"].values())):
+        raise sync.SyncError(f"检测记录的版本、书号或格式不匹配：{path}")
+    if state["version"] == 1:
+        old_draft = state.pop("temporary_draft", None)
+        if old_draft is not None and not isinstance(old_draft, dict):
+            raise sync.SyncError(f"检测记录的旧临时稿格式不匹配：{path}")
+        state["temporary_drafts"] = {"legacy": old_draft} if old_draft else {}
+        state["version"] = 2
+    drafts = state.get("temporary_drafts")
+    if not isinstance(drafts, dict) or not all(isinstance(row, dict) and row for row in drafts.values()):
         raise sync.SyncError(f"检测记录的版本、书号或格式不匹配：{path}")
     return state
 
@@ -232,8 +241,11 @@ def save_report(path: Path, sources: dict[int, SourceChapter], state: dict[str, 
             if failure.get("hash") == sources[number].chapter.digest:
                 lines.append(f"- 第{number}章 {html.escape(' '.join(failure['message'].splitlines()))}")
         lines.append("")
-    if state.get("temporary_draft"):
-        lines.extend(["## 待回收的临时草稿", "", html.escape(state["temporary_draft"]["title"]), ""])
+    if state["temporary_drafts"]:
+        lines.extend(["## 待回收的临时草稿", ""])
+        for record in state["temporary_drafts"].values():
+            lines.append(f"- {html.escape(str(record.get('title', '身份记录不完整')))}")
+        lines.append("")
     path.parent.mkdir(parents=True, exist_ok=True)
     staging = path.with_suffix(".tmp")
     staging.write_text("\n".join(lines), encoding="utf-8")
@@ -243,6 +255,7 @@ def save_report(path: Path, sources: dict[int, SourceChapter], state: dict[str, 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="执行番茄编辑器的稿件风险提示并生成逐章报告。")
     parser.add_argument("--config", type=Path, help="逐书配置路径")
+    parser.add_argument("--jobs", type=int, choices=sync.PARALLEL_PAGE_CHOICES, help="并行工作标签页数")
     targets = parser.add_mutually_exclusive_group()
     targets.add_argument("--all", action="store_true", help="选择全部章节")
     targets.add_argument("--range", dest="chapter_range", help="选择章号范围，例如 12-25")
@@ -255,42 +268,85 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run_checks(config: dict[str, Any], planned: list[SourceChapter], state: dict[str, Any],
-               checkpoint: Callable[[], None]) -> int:
+               checkpoint: Callable[[], None], *, pages: int | None = None) -> int:
     sync.require_playwright()
     from playwright.sync_api import Error as PlaywrightError
     from fanqie_risk_browser import ChapterScanError, RiskBrowser
 
     failed = 0
+    pages = sync.parallel_page_count(config, pages)
+    state_lock = Lock()
+    drafts = state["temporary_drafts"]
+
+    def remember_draft(key: str, slot: dict[str, Any]) -> None:
+        with state_lock:
+            record = slot.get("temporary_draft")
+            if record:
+                drafts[key] = record.copy()
+            else:
+                drafts.pop(key, None)
+            checkpoint()
+
     try:
-        with sync.browser_session(config, force_headed=True) as (_, page):
+        with sync.browser_session(config, force_headed=True, parallel=pages > 1 and len(planned) > 1) as (_, page):
             sync.ensure_writer_login(page)
-            browser = RiskBrowser(page, config, state, checkpoint)
-            browser.cleanup_pending()
-            if planned:
-                browser.load_catalogs()
-            for source in planned:
+
+            def cleanup_remaining() -> None:
+                errors = []
+                for key, record in list(drafts.items()):
+                    slot = {"temporary_draft": record.copy()}
+                    cleanup = RiskBrowser(page, config, slot, lambda: remember_draft(key, slot))
+                    try:
+                        cleanup.cleanup_pending()
+                    except (sync.SyncError, PlaywrightError) as exc:
+                        errors.append(f"{record.get('title', key)}：{exc}")
+                if errors:
+                    raise sync.SyncError("仍有临时稿待回收。\n" + "\n".join(errors))
+
+            cleanup_remaining()
+            if not planned:
+                return 0
+            control = RiskBrowser(page, config, {}, checkpoint)
+            control.load_catalogs()
+            catalog = control.catalog
+            expect_present = pages > 1 and len(planned) > 1 and bool(config.get("_worker_endpoint"))
+
+            def check_one(editor: Any, worker_config: dict[str, Any], source: SourceChapter) -> None:
+                nonlocal failed
                 chapter = source.chapter
                 key = str(chapter.number)
+                slot: dict[str, Any] = {}
+                browser = RiskBrowser(editor, worker_config, slot, lambda: remember_draft(key, slot), catalog)
                 status = {"hash": chapter.digest, "message": "上次检测尚未完成。", "at": sync.now_iso()}
-                state["failures"][key] = status
-                checkpoint()
+                with state_lock:
+                    state["failures"][key] = status
+                    checkpoint()
                 print(f"检测第{key}章 {chapter.title}", flush=True)
                 try:
                     result = browser.check(chapter)
-                    state["chapters"][key] = check_record(source, result)
-                    state["failures"].pop(key)
-                    checkpoint()
-                    print(f"第{key}章完成，番茄标记 {result['risk_count']} 项。", flush=True)
                 except Exception as exc:
-                    failed += 1
                     why = str(exc).splitlines()
-                    state["failures"][key] = {**status, "message": why[0] if why else type(exc).__name__}
-                    checkpoint()
+                    with state_lock:
+                        failed += 1
+                        state["failures"][key] = {**status, "message": why[0] if why else type(exc).__name__}
+                        checkpoint()
                     if not isinstance(exc, ChapterScanError):
                         raise
                     print(f"第{key}章待复检：{exc}", flush=True)
-                finally:
-                    browser.cleanup_pending()
+                else:
+                    record = check_record(source, result)
+                    with state_lock:
+                        state["chapters"][key] = record
+                        state["failures"].pop(key)
+                        checkpoint()
+                    print(f"第{key}章完成，番茄标记 {result['risk_count']} 项。", flush=True)
+                browser.cleanup_pending(expect_present=expect_present)
+
+            try:
+                sync.run_page_jobs(page, config, planned, pages, check_one)
+            finally:
+                # The batch has joined its workers. A serial read can confirm which drafts remain.
+                cleanup_remaining()
     except PlaywrightError as exc:
         detail = exc.message.splitlines()
         raise sync.SyncError(f"番茄窗口操作未完成。{detail[0] if detail else ''}") from exc
@@ -314,8 +370,8 @@ def execute(args: argparse.Namespace, config: dict[str, Any]) -> int:
         print(f"选中 {len(selected)} 章，待检测 {len(planned)} 章。")
         if planned:
             print(f"检测范围：{sync.chapter_ranges(planned)}")
-        if state.get("temporary_draft"):
-            print("还有一条已登记的临时草稿需要回收。")
+        if state["temporary_drafts"]:
+            print(f"还有 {len(state['temporary_drafts'])} 条已登记的临时草稿需要回收。")
         return 0
 
     with sync.exclusive_lock(config["state_file"].parent / "sync.lock"):
@@ -333,8 +389,8 @@ def execute(args: argparse.Namespace, config: dict[str, Any]) -> int:
             sync.save_json(state_path, state)
 
         try:
-            if planned or state.get("temporary_draft"):
-                failed = run_checks(config, planned, state, checkpoint)
+            if planned or state["temporary_drafts"]:
+                failed = run_checks(config, planned, state, checkpoint, pages=getattr(args, "jobs", None))
         finally:
             try:
                 current = read_sources(config["manuscript"])

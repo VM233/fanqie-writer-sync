@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import dataclasses
 import datetime as dt
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -20,8 +22,11 @@ import subprocess
 import sys
 import time
 import urllib.parse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from threading import Lock
+from typing import Any, Callable, Iterable, TypeVar
 
 
 CONFIG_NAME = "fanqie_sync_config.json"
@@ -36,6 +41,9 @@ CATALOG_TIMEOUT_MS = 25_000
 PLAN_VERSION = 1
 STATE_VERSION = 1
 DRAFT_VERIFY_RETRY_DELAYS_MS = (0, 700, 1400, 2400)
+DEFAULT_PARALLEL_PAGES = 3
+PARALLEL_PAGE_CHOICES = range(1, 5)
+PageJob = TypeVar("PageJob")
 CHAPTER_HEADING_RE = re.compile(
     r"^\s*=*\s*第\s*(?P<number>\d+)\s*章\s*(?P<title>.*?)\s*=*\s*$"
 )
@@ -272,6 +280,9 @@ def load_config(config_path: Path) -> dict[str, Any]:
     browser.setdefault("channel", "msedge" if os.name == "nt" else None)
     browser.setdefault("headless", False)
     browser.setdefault("cdp_url", "http://127.0.0.1:9222")
+    browser.setdefault("parallel_pages", DEFAULT_PARALLEL_PAGES)
+    if type(browser["parallel_pages"]) is not int or browser["parallel_pages"] not in PARALLEL_PAGE_CHOICES:
+        raise SyncError("browser.parallel_pages 必须是 1 到 4 的整数。")
     browser["profile_dir"] = (
         base / browser.get("profile_dir", ".fanqie-sync/browser-profile")
     ).resolve()
@@ -285,7 +296,6 @@ def load_config(config_path: Path) -> dict[str, Any]:
     for key in ("max_apply_chapters", "max_manage_pages"):
         if type(config[key]) is not int or config[key] < 1:
             raise SyncError(f"{key} 必须是正整数。")
-    config.setdefault("ai_declaration", None)
     config.setdefault("create_missing_chapters", False)
     config.setdefault("missing_chapters_to_draft", True)
     for key in ("create_missing_chapters", "missing_chapters_to_draft"):
@@ -613,62 +623,161 @@ def exclusive_lock(lock_path: Path):
             release()
 
 
+def profile_cdp_endpoint(profile: Path) -> str | None:
+    try:
+        port, path = (profile / "DevToolsActivePort").read_text(encoding="ascii").splitlines()[:2]
+    except (OSError, ValueError):
+        return None
+    if re.fullmatch(r"[1-9][0-9]{0,4}", port) and int(port) <= 65535 and re.fullmatch(
+        r"/devtools/browser/[0-9a-fA-F-]+", path
+    ):
+        return f"ws://127.0.0.1:{port}{path}"
+    return None
+
+
 @contextlib.contextmanager
-def browser_session(config: dict[str, Any], force_headed: bool = False):
+def owned_browser_page(context: Any):
+    owned_pages = []
+
+    def track(page):
+        owned_pages.append(page)
+        page.on("popup", track)
+
+    def close_pages(keep: int = 0) -> None:
+        closing = owned_pages[keep:]
+        del owned_pages[keep:]
+        for owned_page in reversed(closing):
+            with contextlib.suppress(Exception):
+                owned_page.close()
+
+    page = context.new_page()
+    track(page)
+    try:
+        yield page, close_pages
+    finally:
+        close_pages()
+
+
+@contextlib.contextmanager
+def browser_session(config: dict[str, Any], force_headed: bool = False, *, parallel: bool = False):
     browser_cfg = config["browser"]
+    config.pop("_worker_endpoint", None)
     profile_lock = (
         exclusive_lock(browser_cfg["profile_dir"] / "fanqie-sync.lock")
         if browser_cfg["mode"] == "persistent" else contextlib.nullcontext()
     )
-    with profile_lock:
-        sync_playwright = require_playwright()
-        playwright = sync_playwright().start()
-        context = None
-        owned_context = False
-        owned_pages: list[Any] = []
+    with profile_lock, require_playwright()() as playwright, contextlib.ExitStack() as cleanup:
+        if browser_cfg["mode"] == "cdp":
+            endpoint = browser_cfg["cdp_url"]
+            browser = playwright.chromium.connect_over_cdp(endpoint)
+            cleanup.callback(browser.close)
+            if not browser.contexts:
+                raise SyncError("CDP 浏览器没有可用 context。")
+            context = browser.contexts[0]
+            page, _ = cleanup.enter_context(owned_browser_page(context))
+        elif browser_cfg["mode"] == "persistent":
+            profile = browser_cfg["profile_dir"]
+            profile.mkdir(parents=True, exist_ok=True)
+            previous_endpoint = profile_cdp_endpoint(profile) if parallel else None
+            options = {}
+            if parallel:
+                options["args"] = ["--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1"]
+            try:
+                context = playwright.chromium.launch_persistent_context(
+                    user_data_dir=str(profile),
+                    channel=browser_cfg.get("channel") or None,
+                    headless=not force_headed and bool(browser_cfg.get("headless", False)),
+                    viewport={"width": 1440, "height": 1000},
+                    accept_downloads=False,
+                    **options,
+                )
+            except Exception as exc:
+                raise SyncError(
+                    "专用浏览器启动失败；请核对 browser.channel 对应的浏览器及配置目录占用。"
+                ) from exc
+            cleanup.callback(context.close)
+            page = context.pages[0] if context.pages else context.new_page()
+            endpoint = profile_cdp_endpoint(profile) if parallel else None
+            if endpoint == previous_endpoint:
+                endpoint = None
+        else:
+            raise SyncError(f"未知浏览器模式：{browser_cfg['mode']}")
+        if parallel and endpoint:
+            config["_worker_endpoint"] = endpoint
+            cleanup.callback(config.pop, "_worker_endpoint", None)
+        yield context, page
 
-        def track_page(page):
-            owned_pages.append(page)
-            page.on("popup", track_page)
 
+@contextlib.contextmanager
+def worker_browser_page(endpoint: str):
+    # Each thread owns its Playwright instance. Disconnecting it leaves the shared browser running.
+    with require_playwright()() as playwright:
+        connect = playwright.chromium.connect_over_cdp
+        options = {"timeout": 10_000}
+        if "no_defaults" in inspect.signature(connect).parameters:
+            options["no_defaults"] = True
+        browser = connect(endpoint, **options)
         try:
-            if browser_cfg["mode"] == "cdp":
-                browser = playwright.chromium.connect_over_cdp(browser_cfg["cdp_url"])
-                if not browser.contexts:
-                    raise SyncError("CDP 浏览器没有可用 context。")
-                context = browser.contexts[0]
-                track_page(context.new_page())
-            elif browser_cfg["mode"] == "persistent":
-                browser_cfg["profile_dir"].mkdir(parents=True, exist_ok=True)
-                try:
-                    context = playwright.chromium.launch_persistent_context(
-                        user_data_dir=str(browser_cfg["profile_dir"]),
-                        channel=browser_cfg.get("channel") or None,
-                        headless=(
-                            False
-                            if force_headed
-                            else bool(browser_cfg.get("headless", False))
-                        ),
-                        viewport={"width": 1440, "height": 1000},
-                        accept_downloads=False,
-                    )
-                except Exception as exc:
-                    raise SyncError(
-                        "专用浏览器启动失败；请核对 browser.channel 对应的浏览器及配置目录占用。"
-                    ) from exc
-                owned_context = True
-            else:
-                raise SyncError(f"未知浏览器模式：{browser_cfg['mode']}")
-            page = owned_pages[0] if owned_pages else (context.pages[0] if context.pages else context.new_page())
-            yield context, page
+            if not browser.contexts:
+                raise SyncError("工作标签页没有可用的浏览器会话。")
+            with owned_browser_page(browser.contexts[0]) as owned:
+                yield owned
         finally:
-            for owned_page in reversed(owned_pages):
-                with contextlib.suppress(Exception):
-                    owned_page.close()
-            if owned_context and context is not None:
-                context.close()
-            # CDP 模式绝不能 browser.close()，否则会关闭用户现有浏览器。
-            playwright.stop()
+            with contextlib.suppress(Exception):
+                browser.close()
+
+
+def parallel_page_count(config: dict[str, Any], override: int | None = None) -> int:
+    return override if override is not None else config.get("browser", {}).get(
+        "parallel_pages", DEFAULT_PARALLEL_PAGES
+    )
+
+
+def run_page_jobs(
+    page: Any, config: dict[str, Any], tasks: list[PageJob], pages: int,
+    action: Callable[[Any, dict[str, Any], PageJob], None],
+) -> None:
+    count = min(pages, len(tasks))
+    endpoint = config.get("_worker_endpoint")
+    if count <= 1 or not endpoint:
+        if count > 1:
+            print("浏览器未提供并行连接，本批使用单页。", flush=True)
+        for task in tasks:
+            action(page, config, task)
+        return
+
+    print(f"使用 {count} 个工作标签页处理 {len(tasks)} 章。", flush=True)
+    queue = deque(tasks)
+    queue_lock = Lock()
+
+    def stop_dispatch() -> None:
+        with queue_lock:
+            queue.clear()
+
+    def run_worker() -> None:
+        with contextlib.ExitStack() as cleanup:
+            try:
+                worker_config = copy.deepcopy(config)
+                worker_page, close_pages = cleanup.enter_context(worker_browser_page(endpoint))
+                while True:
+                    with queue_lock:
+                        if not queue:
+                            return
+                        task = queue.popleft()
+                    action(worker_page, worker_config, task)
+                    close_pages(keep=1)
+            except BaseException:
+                stop_dispatch()
+                raise
+
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        try:
+            futures = [pool.submit(run_worker) for _ in range(count)]
+            for future in as_completed(futures):
+                future.result()
+        except BaseException:
+            stop_dispatch()
+            raise
 
 
 def manage_url(config: dict[str, Any], page_type: str = "1") -> str:
@@ -1508,6 +1617,30 @@ def assert_editor_volume(page: Any, config: dict[str, Any], chapter: Chapter) ->
     return actual
 
 
+def click_open_editor(page: Any, button: Any) -> Any:
+    # Only the serial path opens an editor without a known item ID.
+    pages_before = set(page.context.pages)
+    previous_url = page.url
+    popups = []
+
+    def capture(popup):
+        popups.append(popup)
+
+    page.on("popup", capture)
+    try:
+        button.click()
+        page.wait_for_timeout(2500)
+    finally:
+        page.remove_listener("popup", capture)
+    if not popups and page.url == previous_url:
+        popups = [candidate for candidate in page.context.pages if candidate not in pages_before]
+    if len(popups) > 1:
+        raise SyncError("编辑操作打开了多个新页面，无法确认目标。")
+    editor_page = popups[0] if popups else page
+    wait_for_page(editor_page)
+    return editor_page
+
+
 def open_existing_editor(
     page: Any,
     config: dict[str, Any],
@@ -1515,11 +1648,33 @@ def open_existing_editor(
     page_type: str = "1",
     *,
     restore_draft: bool = True,
+    expected_item_id: str | None = None,
 ) -> Any:
+    if expected_item_id is not None and not re.fullmatch(r"[0-9]+", expected_item_id):
+        raise SyncError(f"第{chapter.number}章的目录缺少可核对的编辑器 ID。")
+    if page_type == "2" and expected_item_id is not None:
+        # The draft catalog was already verified. Re-scanning its changing pages can lose this row.
+        address = (
+            f"{WRITER_ORIGIN}/main/writer/{config['book_id']}/publish/"
+            f"{expected_item_id}/?enter_from=modifydraft"
+        )
+        goto_page(page, address)
+        if editor_item_id(page, config) != expected_item_id:
+            raise SyncError(f"第{chapter.number}章草稿编辑器 ID 和后台目录不一致。")
+        dismiss_guides(page)
+        wait_for_editor_serial(page, chapter)
+        if editor_item_id(page, config) != expected_item_id:
+            raise SyncError(f"第{chapter.number}章加载时进入了另一条草稿。")
+        if restore_draft:
+            continue_latest_draft(page)
+        assert_editor_volume(page, config, chapter)
+        return page
+
     row, row_text = find_chapter_row(page, config, chapter.number, page_type)
     if re.search(r"不可编辑|禁止修改", row_text):
         raise SyncError(f"第{chapter.number}章当前不可编辑：{row_text}")
 
+    address = None
     links = row.locator("a[href*='/publish/']")
     for index in range(links.count()):
         link = links.nth(index)
@@ -1527,29 +1682,36 @@ def open_existing_editor(
             continue
         href = link.get_attribute("href")
         if href:
-            goto_page(page, urllib.parse.urljoin(page.url, href))
-            if restore_draft:
-                continue_latest_draft(page)
-            dismiss_guides(page)
-            assert_editor_volume(page, config, chapter)
-            return page
+            candidate = urllib.parse.urljoin(page.url, href)
+            assert_book_editor_url(candidate, config)
+            path = urllib.parse.urlsplit(candidate).path.rstrip("/")
+            if expected_item_id is None or path.rsplit("/", 1)[-1] == expected_item_id:
+                address = candidate
+                break
 
-    edit = visible_locator(
-        row.locator(
-            "button:has-text('编辑'), a:has-text('编辑'), button:has-text('修改'), "
-            "a:has-text('修改'), [aria-label*='编辑'], [title*='编辑']"
+    if address is None and expected_item_id is not None:
+        address = (
+            f"{WRITER_ORIGIN}/main/writer/{config['book_id']}/publish/"
+            f"{expected_item_id}?enter_from=modifychapter"
         )
-    )
-    if edit is None:
-        raise SyncError(
-            f"找到第{chapter.number}章，但没有安全可识别的编辑入口；已拒绝盲点最后一个图标。"
+
+    if address is not None:
+        goto_page(page, address)
+        editor_page = page
+    else:
+        edit = visible_locator(
+            row.locator(
+                "button:has-text('编辑'), a:has-text('编辑'), button:has-text('修改'), "
+                "a:has-text('修改'), [aria-label*='编辑'], [title*='编辑']"
+            )
         )
-    pages_before = list(page.context.pages)
-    edit.click()
-    page.wait_for_timeout(2500)
-    new_pages = [item for item in page.context.pages if item not in pages_before]
-    editor_page = new_pages[-1] if new_pages else page
-    wait_for_page(editor_page)
+        if edit is None:
+            raise SyncError(
+                f"找到第{chapter.number}章，但没有安全可识别的编辑入口；已拒绝盲点最后一个图标。"
+            )
+        editor_page = click_open_editor(page, edit)
+    if expected_item_id is not None and editor_item_id(editor_page, config) != expected_item_id:
+        raise SyncError(f"第{chapter.number}章编辑器 ID 和后台目录不一致。")
     if restore_draft:
         continue_latest_draft(editor_page)
     dismiss_guides(editor_page)
@@ -1597,12 +1759,7 @@ def open_new_editor(page: Any, config: dict[str, Any], chapter: Chapter) -> Any:
         button = visible_locator(page.get_by_text("新建章节", exact=True))
     if button is None:
         raise SyncError("章节管理页未找到“新建章节”。")
-    pages_before = list(page.context.pages)
-    button.click()
-    page.wait_for_timeout(2500)
-    new_pages = [item for item in page.context.pages if item not in pages_before]
-    editor_page = new_pages[-1] if new_pages else page
-    wait_for_page(editor_page)
+    editor_page = click_open_editor(page, button)
     dismiss_guides(editor_page)
     assert_editor_volume(editor_page, config, chapter)
     return editor_page
@@ -1744,11 +1901,18 @@ el => {
 """
 
 
+def editor_serial_input(page: Any) -> Any:
+    # 番茄的标题输入框也使用 serial-input。
+    return page.locator(
+        "input:is([inputmode='numeric'], .serial-input, [placeholder*='章节号'])"
+        ":not(.serial-editor-input-hint-area):not([placeholder*='标题'])"
+        ":not([placeholder*='章节名']):visible"
+    )
+
+
 def fill_editor(page: Any, chapter: Chapter, is_new: bool) -> None:
     if is_new:
-        serial = visible_locator(page.locator("input[inputmode='numeric'], input.serial-input"))
-        if serial is None:
-            serial = visible_locator(page.get_by_placeholder("章节号"))
+        serial = visible_locator(editor_serial_input(page))
         if serial is None:
             raise SyncError("新建章节时未找到章节号输入框。")
         serial.fill(str(chapter.number))
@@ -1892,18 +2056,28 @@ def verify_open_editor_exact(
         )
 
 
+def read_editor_serial(page: Any) -> str:
+    field = visible_locator(editor_serial_input(page))
+    return field.input_value() if field else ""
+
+
+def wait_for_editor_serial(page: Any, chapter: Chapter) -> None:
+    from playwright.sync_api import expect
+
+    try:
+        expect(editor_serial_input(page).first).to_have_value(str(chapter.number), timeout=10_000)
+    except AssertionError as exc:
+        raise SyncError(f"第{chapter.number}章草稿编辑器在 10 秒内未显示正确章号。") from exc
+
+
 def read_open_editor(page: Any) -> tuple[str, str, str]:
     editor = main_editor(page)
     body = normalize_text(editor.evaluate(READ_EDITOR_JS))
     title_input = visible_locator(
         page.locator("input[placeholder*='标题'], input[placeholder*='章节名']")
     )
-    serial_input = visible_locator(
-        page.locator("input[inputmode='numeric'], input.serial-input")
-    )
     title = title_input.input_value() if title_input else ""
-    serial = serial_input.input_value() if serial_input else ""
-    return title, body, serial
+    return title, body, read_editor_serial(page)
 
 
 def find_saved_draft_row(
@@ -1944,6 +2118,7 @@ def verify_draft_exact(page: Any, config: dict[str, Any], chapter: Chapter) -> s
         address = urllib.parse.urlsplit(editor_url)
         saved_url = urllib.parse.urlunsplit(address._replace(query="enter_from=modifydraft", fragment=""))
         goto_page(page, saved_url)
+        wait_for_editor_serial(page, chapter)
         if urllib.parse.urlsplit(page.url).path.rstrip("/") != address.path.rstrip("/"):
             raise SyncError(f"第{chapter.number}章草稿回读进入了另一条草稿。")
         # 不点击“继续编辑”，避免用浏览器本地恢复内容冒充服务器版本。
@@ -2023,19 +2198,13 @@ def reach_final_modal(page: Any, chapter: Chapter) -> Any:
     raise SyncError("未到达最终发布确认弹窗。")
 
 
-def set_ai_declaration(modal: Any, config: dict[str, Any]) -> None:
-    declaration = config.get("ai_declaration")
-    if declaration not in ("yes", "no"):
-        raise SyncError(
-            "apply 前必须在配置中将 ai_declaration 明确设为 yes 或 no，脚本不会替作者猜测。"
-        )
-    label = "是" if declaration == "yes" else "否"
+def set_ai_declaration(modal: Any) -> None:
     candidates = modal.locator("label, [role='radio'], .arco-radio, .arco-radio-wrapper")
-    target = visible_locator(candidates.filter(has_text=re.compile(rf"^\s*{label}(?:\s|$)")))
+    target = visible_locator(candidates.filter(has_text=re.compile(r"^\s*否(?:\s|$)")))
     if target is None:
-        target = visible_locator(modal.get_by_text(label, exact=True))
+        target = visible_locator(modal.get_by_text("否", exact=True))
     if target is None:
-        raise SyncError(f"最终弹窗未找到 AI 声明选项“{label}”。")
+        raise SyncError("最终弹窗未找到 AI 创作声明选项“否”。")
     target.click()
 
 
@@ -2049,7 +2218,7 @@ def submit_and_verify(
     previous_title: str | None = None,
 ) -> str:
     modal = reach_final_modal(page, chapter)
-    set_ai_declaration(modal, config)
+    set_ai_declaration(modal)
     if capture_evidence:
         screenshot(page, config, chapter, "before_confirm")
     confirm = visible_locator(modal.get_by_text("确认发布", exact=True))
@@ -2225,9 +2394,9 @@ def editor_item_id(page: Any, config: dict[str, Any]) -> str:
 def matching_server_editor(
     page: Any, config: dict[str, Any], chapter: Chapter, row: dict[str, Any], page_type: str
 ) -> tuple[Any, bool]:
-    editor = open_existing_editor(page, config, chapter, page_type, restore_draft=False)
-    if editor_item_id(editor, config) != str(row.get("item_id")):
-        raise SyncError(f"第{chapter.number}章编辑器 ID 和后台目录不一致。")
+    editor = open_existing_editor(
+        page, config, chapter, page_type, restore_draft=False, expected_item_id=str(row.get("item_id"))
+    )
     title, body, serial = read_open_editor(editor)
     known_empty_draft = page_type == "2" and row.get("word_number") == 0
     if not title or (not body and not known_empty_draft) or serial != str(chapter.number):
@@ -2235,17 +2404,10 @@ def matching_server_editor(
     return editor, title == chapter.title and body == platform_body(chapter.body)
 
 
-def choose_ai_declaration(args: argparse.Namespace, config: dict[str, Any]) -> None:
-    declaration = args.ai_declaration or config.get("ai_declaration")
-    if declaration not in ("yes", "no"):
-        try:
-            answer = input("提交修订前请选择 AI 创作声明，输入 y 表示是，n 表示否。 ")
-        except EOFError as exc:
-            raise SyncError("需要作者选择本次修订的 AI 创作声明。") from exc
-        declaration = {"y": "yes", "n": "no", "是": "yes", "否": "no"}.get(answer.strip().lower())
-    if declaration not in ("yes", "no"):
-        raise SyncError("未选择有效的 AI 创作声明。")
-    config["ai_declaration"] = declaration
+def verify_prepared_editor(page: Any, config: dict[str, Any], chapter: Chapter, item_id: str) -> None:
+    if editor_item_id(page, config) != item_id:
+        raise SyncError(f"第{chapter.number}章填写后打开了另一个编辑器。")
+    verify_open_editor_exact(page, config, chapter, "提交前")
 
 
 def command_sync(args: argparse.Namespace, config: dict[str, Any]) -> int:
@@ -2255,7 +2417,8 @@ def command_sync(args: argparse.Namespace, config: dict[str, Any]) -> int:
         raise SyncError(f"本地缺少已记录的第{chapter_ranges(deleted)}章，请先核对删章或重编号。")
     changed = {change.number for change in changes}
     state = load_state(config)
-    with browser_session(config, force_headed=True) as (_, page):
+    pages = parallel_page_count(config, getattr(args, "jobs", None))
+    with browser_session(config, force_headed=True, parallel=pages > 1 and len(current) > 1) as (_, page):
         from playwright.sync_api import Error as PlaywrightError
 
         ensure_writer_login(page)
@@ -2271,86 +2434,115 @@ def command_sync(args: argparse.Namespace, config: dict[str, Any]) -> int:
             ]
             draft_ids = {str(row.get("item_id")) for row in draft_rows}
             creation_url = new_draft_url(page, config) if any(c.number not in drafts for c in draft_work) else None
-            pending = state.get("pending_draft") or {}
             print(
                 f"本地 {len(current)} 章，番茄章节列表 {len(published)} 章，草稿箱 {len(draft_rows)} 条。"
                 f"本次核对已提交章节 {len(revisions)} 章，处理草稿 {len(draft_work)} 章。",
                 flush=True,
             )
 
-            checked = submitted = saved = 0
-            revision_error = None
-            for chapter in revisions:
+            progress = {"identical": 0, "published": 0, "draft": 0}
+            revision_errors = []
+            state_lock = Lock()
+
+            def record(chapter: Chapter, receipt: str, target: str, identical: bool) -> None:
+                with state_lock:
+                    pending = state.get("pending_draft") or {}
+                    if target == "draft" and pending.get("number") == chapter.number:
+                        state.pop("pending_draft", None)
+                    mark_success(config, state, root, chapter, receipt, target)
+                    progress["identical" if identical else target] += 1
+
+            def sync_revision(editor: Any, worker_config: dict[str, Any], chapter: Chapter) -> None:
                 number = chapter.number
+                with state_lock:
+                    if revision_errors:
+                        return
                 try:
-                    page, identical = matching_server_editor(page, config, chapter, published[number], "1")
+                    editor, identical = matching_server_editor(editor, worker_config, chapter, published[number], "1")
                     if identical:
                         receipt = f"第{number}章已与番茄服务器内容逐字核对"
-                        checked += 1
                     else:
                         if published[number].get("display_status") != 1:
                             raise SyncError(f"第{number}章当前处于审核或其他不可确认的状态。")
-                        choose_ai_declaration(args, config)
                         print(f"第{number}章有修订，正在提交番茄审核。", flush=True)
-                        fill_with_recovery(page, chapter, False)
+                        fill_with_recovery(editor, chapter, False)
+                        verify_prepared_editor(editor, worker_config, chapter, str(published[number].get("item_id")))
                         receipt = submit_and_verify(
-                            page, config, chapter, capture_evidence=False,
+                            editor, worker_config, chapter, capture_evidence=False,
                             previous_title=published[number].get("title"),
                         )
                         if "修改审核中" not in receipt:
-                            page, exact = matching_server_editor(page, config, chapter, published[number], "1")
+                            _, exact = matching_server_editor(editor, worker_config, chapter, published[number], "1")
                             if not exact:
                                 raise SyncError(f"第{number}章提交后的服务器正文或标题不一致。")
-                        submitted += 1
-                    mark_success(config, state, root, chapter, receipt, "published")
-                    print(f"第{number}章{'内容一致' if identical else '修订已提交并核对状态'}。", flush=True)
                 except (SyncError, PlaywrightError) as exc:
-                    revision_error = f"第{number}章的修订流程中断：{exc}"
-                    print(revision_error, flush=True)
-                    break
+                    message = f"第{number}章的修订流程中断：{exc}"
+                    with state_lock:
+                        revision_errors.append(message)
+                    print(message, flush=True)
+                    return
+                record(chapter, receipt, "published", identical)
+                print(f"第{number}章{'内容一致' if identical else '修订已提交并核对状态'}。", flush=True)
 
-            for index, chapter in enumerate(draft_work, 1):
+            def sync_draft(editor: Any, worker_config: dict[str, Any], chapter: Chapter) -> None:
                 number = chapter.number
-                print(f"[{index}/{len(draft_work)}] 同步第{number}章草稿。", flush=True)
+                print(f"同步第{number}章草稿。", flush=True)
                 if number in drafts:
-                    page, identical = matching_server_editor(page, config, chapter, drafts[number], "2")
-                elif pending.get("number") == number and pending.get("item_id") in draft_ids:
-                    draft_id = pending["item_id"]
-                    if not draft_id.isdigit() or any(str(row.get("item_id")) == draft_id for row in drafts.values()):
-                        raise SyncError(f"第{number}章的待续跑草稿与后台编号冲突。")
-                    address = f"{WRITER_ORIGIN}/main/writer/{config['book_id']}/publish/{draft_id}?enter_from=modifydraft"
-                    goto_page(page, address)
-                    if editor_item_id(page, config) != draft_id:
-                        raise SyncError(f"第{number}章的待续跑草稿打开后 ID 不一致。")
-                    identical = False
+                    editor, identical = matching_server_editor(editor, worker_config, chapter, drafts[number], "2")
+                    draft_id = str(drafts[number].get("item_id"))
                 else:
-                    assert creation_url is not None
-                    page = open_new_draft_editor(page, config, chapter, creation_url)
-                    draft_id = editor_item_id(page, config)
-                    if draft_id in draft_ids:
-                        raise SyncError(f"第{number}章的新建入口返回了已有草稿 ID。")
-                    draft_ids.add(draft_id)
-                    pending = {"number": number, "item_id": draft_id}
-                    state["pending_draft"] = pending
-                    save_json(config["state_file"], state)
+                    pending = state.get("pending_draft") or {}
+                    if pending.get("number") == number and pending.get("item_id") in draft_ids:
+                        draft_id = pending["item_id"]
+                        if not draft_id.isdigit() or any(str(row.get("item_id")) == draft_id for row in drafts.values()):
+                            raise SyncError(f"第{number}章的待续跑草稿与后台编号冲突。")
+                        address = (
+                            f"{WRITER_ORIGIN}/main/writer/{config['book_id']}/publish/"
+                            f"{draft_id}?enter_from=modifydraft"
+                        )
+                        goto_page(editor, address)
+                        if editor_item_id(editor, worker_config) != draft_id:
+                            raise SyncError(f"第{number}章的待续跑草稿打开后 ID 不一致。")
+                    else:
+                        assert creation_url is not None
+                        editor = open_new_draft_editor(editor, worker_config, chapter, creation_url)
+                        draft_id = editor_item_id(editor, worker_config)
+                        if draft_id in draft_ids:
+                            raise SyncError(f"第{number}章的新建入口返回了已有草稿 ID。")
+                        draft_ids.add(draft_id)
+                        state["pending_draft"] = {"number": number, "item_id": draft_id}
+                        save_json(config["state_file"], state)
                     identical = False
                 if identical:
                     receipt = f"第{number}章草稿已与番茄服务器内容逐字核对"
-                    checked += 1
                 else:
-                    fill_with_recovery(page, chapter, True)
-                    save_draft(page, chapter)
-                    receipt = verify_draft_exact(page, config, chapter)
-                    saved += 1
-                if pending.get("number") == number:
-                    state.pop("pending_draft", None)
-                    pending = {}
-                mark_success(config, state, root, chapter, receipt, "draft")
+                    fill_with_recovery(editor, chapter, True)
+                    verify_prepared_editor(editor, worker_config, chapter, draft_id)
+                    save_draft(editor, chapter)
+                    receipt = verify_draft_exact(editor, worker_config, chapter)
+                record(chapter, receipt, "draft", identical)
                 print(f"第{number}章草稿{'内容一致' if identical else '已保存并回读'}。", flush=True)
 
-            print(f"本次草稿保存 {saved} 章，修订提交 {submitted} 章，内容一致 {checked} 章。", flush=True)
-            if revision_error:
-                raise SyncError(revision_error)
+            def sync_known(editor: Any, worker_config: dict[str, Any], task: tuple[str, Chapter]) -> None:
+                target, chapter = task
+                action = sync_revision if target == "published" else sync_draft
+                action(editor, worker_config, chapter)
+
+            known = [("published", chapter) for chapter in revisions]
+            if pages > 1 and config.get("_worker_endpoint"):
+                known.extend(("draft", chapter) for chapter in draft_work if chapter.number in drafts)
+                draft_work = [chapter for chapter in draft_work if chapter.number not in drafts]
+            run_page_jobs(page, config, known, pages, sync_known)
+            # A numbered draft may change the book's numbering and the draft list.
+            for chapter in draft_work:
+                sync_draft(page, config, chapter)
+
+            print(
+                f"本次草稿保存 {progress['draft']} 章，修订提交 {progress['published']} 章，"
+                f"内容一致 {progress['identical']} 章。", flush=True,
+            )
+            if revision_errors:
+                raise SyncError("\n".join(revision_errors))
         except PlaywrightError as exc:
             raise SyncError(f"番茄页面交互中断：{exc}") from exc
 
@@ -2595,10 +2787,6 @@ def command_verify_draft(args: argparse.Namespace, config: dict[str, Any]) -> in
 def command_apply(args: argparse.Namespace, config: dict[str, Any]) -> int:
     if not args.confirm_publish:
         raise SyncError("真实提交必须显式传入 --confirm-publish。")
-    if config.get("ai_declaration") not in ("yes", "no"):
-        raise SyncError(
-            "apply 前必须在配置中将 ai_declaration 明确设为 yes 或 no，脚本不会替作者猜测。"
-        )
     try:
         root, changes = selected_actionable_changes(args, config)
     except SyncError as exc:
@@ -2613,62 +2801,95 @@ def command_apply(args: argparse.Namespace, config: dict[str, Any]) -> int:
         )
     state = load_state(config)
     skipped_missing: list[int] = []
+    pages = parallel_page_count(config, getattr(args, "jobs", None))
+    state_lock = Lock()
+    allow_create = bool(args.allow_create_missing or config.get("create_missing_chapters"))
+    missing_to_draft = bool(args.missing_to_draft or (
+        config.get("missing_chapters_to_draft") and not args.allow_create_missing
+    ))
     config["_published_lookup_cache_enabled"] = len(changes) > 1
     if len(changes) == 1:
         config.pop("_published_page_index", None)
         config.pop("_published_chapter_locations", None)
         print("单章同步：直接查找章节。")
     print_plan(changes)
-    with browser_session(config) as (_, page):
-        for index, change in enumerate(changes, start=1):
-            chapter = change.chapter
-            assert chapter is not None
-            volume = volume_for_chapter(config, chapter.number)
-            volume_label = f"（{volume}）" if volume else ""
-            print(
-                f"\n[{index}/{len(changes)}] 处理第{chapter.number}章"
-                f"《{chapter.title}》{volume_label}"
+
+    def apply_one(
+        page: Any, worker_config: dict[str, Any], task: tuple[int, Change],
+        existing: tuple[str, dict[str, Any]] | None = None,
+    ) -> Any:
+        index, change = task
+        chapter = change.chapter
+        assert chapter is not None
+        volume = volume_for_chapter(worker_config, chapter.number)
+        volume_label = f"（{volume}）" if volume else ""
+        print(
+            f"\n[{index}/{len(changes)}] 处理第{chapter.number}章"
+            f"《{chapter.title}》{volume_label}",
+            flush=True,
+        )
+        if existing:
+            page_type, row = existing
+            editor_page = open_existing_editor(
+                page, worker_config, chapter, page_type, expected_item_id=str(row.get("item_id"))
             )
+            is_new = page_type == "2"
+            remote_target = "draft" if is_new else "published"
+        else:
             try:
                 editor_page, is_new, remote_target = open_editor_for_change(
-                    page,
-                    config,
-                    change,
-                    bool(args.allow_create_missing or config.get("create_missing_chapters")),
-                    bool(
-                        args.missing_to_draft
-                        or (
-                            config.get("missing_chapters_to_draft")
-                            and not args.allow_create_missing
-                        )
-                    ),
+                    page, worker_config, change, allow_create, missing_to_draft,
                 )
             except RemoteChapterMissing:
                 if not args.skip_missing:
                     raise
                 skipped_missing.append(chapter.number)
                 print(f"第{chapter.number}章远端不存在，已跳过；没有创建或发布。")
-                continue
-            fill_with_recovery(editor_page, chapter, is_new)
-            screenshot(editor_page, config, chapter, "filled")
-            if remote_target == "draft":
-                save_draft(editor_page, chapter)
-                row_text = verify_draft_exact(editor_page, config, chapter)
-                screenshot(editor_page, config, chapter, "draft_verified")
-                mark_success(config, state, root, chapter, row_text, "draft")
-                print(f"第{chapter.number}章尚未发布，已同步到草稿箱并验证：{row_text}")
-            else:
-                row_text = submit_and_verify(
-                    editor_page,
-                    config,
-                    chapter,
-                    new_published=is_new,
-                )
-                mark_success(config, state, root, chapter, row_text, "published")
-                print(f"第{chapter.number}章已提交并核对列表状态：{row_text}")
-            page = editor_page
-            if index < len(changes):
-                time.sleep(1)
+                return page
+        fill_with_recovery(editor_page, chapter, is_new)
+        if existing:
+            verify_prepared_editor(editor_page, worker_config, chapter, str(existing[1].get("item_id")))
+        screenshot(editor_page, worker_config, chapter, "filled")
+        if remote_target == "draft":
+            save_draft(editor_page, chapter)
+            row_text = verify_draft_exact(editor_page, worker_config, chapter)
+            screenshot(editor_page, worker_config, chapter, "draft_verified")
+            status = "已同步到草稿箱并验证"
+        else:
+            row_text = submit_and_verify(editor_page, worker_config, chapter, new_published=is_new)
+            status = "已提交并核对列表状态"
+        with state_lock:
+            mark_success(config, state, root, chapter, row_text, remote_target)
+        print(f"第{chapter.number}章{status}：{row_text}", flush=True)
+        return editor_page
+
+    with browser_session(config, parallel=pages > 1 and len(changes) > 1) as (_, page):
+        from playwright.sync_api import Error as PlaywrightError
+
+        tasks = list(enumerate(changes, 1))
+        try:
+            if pages > 1 and len(tasks) > 1 and config.get("_worker_endpoint"):
+                published = index_catalog(read_published_catalog(page, config), "章节列表")
+                drafts = index_catalog(read_draft_catalog(page, config), "草稿箱")
+                existing = {number: ("2", row) for number, row in drafts.items()}
+                existing.update({number: ("1", row) for number, row in published.items()})
+
+                def apply_known(editor: Any, worker_config: dict[str, Any], task: tuple[int, Change]) -> None:
+                    apply_one(editor, worker_config, task, existing[task[1].number])
+
+                missing = [task for task in tasks if task[1].number not in existing]
+                if allow_create and not missing_to_draft and missing:
+                    print("本批包含新发布章节，将按计划顺序提交。", flush=True)
+                else:
+                    known = [task for task in tasks if task[1].number in existing]
+                    run_page_jobs(page, config, known, pages, apply_known)
+                    tasks = missing
+            for offset, task in enumerate(tasks, 1):
+                page = apply_one(page, config, task)
+                if offset < len(tasks):
+                    time.sleep(1)
+        except PlaywrightError as exc:
+            raise SyncError(f"番茄页面交互中断：{exc}") from exc
     if skipped_missing:
         print("已跳过远端缺失章节：" + ", ".join(map(str, skipped_missing)))
         print("因存在未同步章节，本次不会推进完整同步 commit 基线。")
@@ -2680,8 +2901,6 @@ def command_apply(args: argparse.Namespace, config: dict[str, Any]) -> int:
 def command_install_hook(args: argparse.Namespace, config: dict[str, Any]) -> int:
     if not args.confirm_publish:
         raise SyncError("启用提交后自动同步必须显式传入 --confirm-publish。")
-    if config.get("ai_declaration") not in ("yes", "no"):
-        raise SyncError("安装自动提交 hook 前，必须先配置 ai_declaration=yes 或 no。")
     root, _, _ = current_and_baseline(config)
     hook = root / run_git(["rev-parse", "--git-path", "hooks/post-commit"], root).stdout.strip()
     marker = "# fanqie-sync-hook"
@@ -2714,8 +2933,6 @@ exit 0
 def command_hook_sync(args: argparse.Namespace, config: dict[str, Any]) -> int:
     if not load_state(config).get("hook_installed_at"):
         raise SyncError("请先使用 install-hook 明确启用自动同步。")
-    if config.get("ai_declaration") not in ("yes", "no"):
-        raise SyncError("hook-sync 需要 ai_declaration=yes 或 no。")
     root, _, changes = calculate_changes(config, include_all=False)
     deleted = [change for change in changes if change.kind == "deleted"]
     if deleted:
@@ -2756,8 +2973,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("login", help="打开专用浏览器，人工登录并保存会话")
     subparsers.add_parser("check", help="只读核对配置书号的章节管理页")
-    sync = subparsers.add_parser("sync", help="登录后保存缺失章节为草稿，并提交已有章节的修订")
-    sync.add_argument("--ai-declaration", choices=("yes", "no"), help="本次提交修订使用的 AI 创作声明")
+    sync_command = subparsers.add_parser("sync", help="登录后保存缺失章节为草稿，并提交已有章节的修订")
+    sync_command.add_argument("--jobs", type=int, choices=PARALLEL_PAGE_CHOICES, help="并行工作标签页数")
 
     adopt = subparsers.add_parser(
         "adopt", help="核对并认领作者已手动同步的章节，不修改番茄后台"
@@ -2817,6 +3034,7 @@ def build_parser() -> argparse.ArgumentParser:
     verify_draft.add_argument("--chapters", required=True, help="只允许指定一章，例如 58")
 
     apply = subparsers.add_parser("apply", help="提交所有选中变更并回到管理页验证")
+    apply.add_argument("--jobs", type=int, choices=PARALLEL_PAGE_CHOICES, help="并行工作标签页数")
     apply.add_argument("--chapters", help="仅选择章节，例如 1,3,5-8")
     apply.add_argument(
         "--from-chapter",

@@ -1,6 +1,8 @@
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Barrier, Event
 from unittest import mock
 
 import fanqie_sync
@@ -449,13 +451,14 @@ class ChapterParserTests(unittest.TestCase):
         chapter = fanqie_sync.Chapter(75, "测试", "正文", 0, 0, "hash")
         with mock.patch.object(fanqie_sync, "goto_page") as goto, mock.patch.object(
             fanqie_sync, "verify_open_editor_exact"
-        ) as verify_editor, mock.patch.object(
+        ) as verify_editor, mock.patch.object(fanqie_sync, "wait_for_editor_serial") as wait_serial, mock.patch.object(
             fanqie_sync,
             "find_saved_draft_row",
             side_effect=AssertionError("有当前草稿ID时不应退出到列表查找"),
         ), mock.patch("builtins.print") as print_line:
             row_text = fanqie_sync.verify_draft_exact(page, {}, chapter)
         goto.assert_called_once_with(page, page.url.replace("enter_from=newdraft", "enter_from=modifydraft"))
+        wait_serial.assert_called_once_with(page, chapter)
         verify_editor.assert_called_once_with(page, {}, chapter, "草稿")
         print_line.assert_called_once_with("正在从服务器原地回读第75章草稿。")
         self.assertEqual(
@@ -536,6 +539,28 @@ class ChapterParserTests(unittest.TestCase):
             )
         self.assertEqual(lookup.call_count, 2)
 
+    def test_submission_selects_no_ai_declaration_before_confirming(self):
+        page, modal, controls = mock.Mock(), mock.Mock(), mock.Mock()
+        page.locator.return_value.inner_text.return_value = ""
+        modal.get_by_text.side_effect = lambda text, *, exact: {
+            "否": controls.no,
+            "确认发布": controls.confirm,
+        }[text]
+        chapter = fanqie_sync.parse_chapters("第3章 新标题\n正文")[3]
+        with (
+            mock.patch.object(fanqie_sync, "reach_final_modal", return_value=modal),
+            mock.patch.object(fanqie_sync, "visible_locator", side_effect=[None, controls.no, controls.confirm]),
+            mock.patch.object(fanqie_sync, "visible_dialogs", return_value=[]),
+            mock.patch.object(fanqie_sync, "find_chapter_row", return_value=(object(), "第3章 新标题 修改审核中")),
+        ):
+            fanqie_sync.submit_and_verify(page, {"ai_declaration": "yes"}, chapter, capture_evidence=False)
+
+        self.assertEqual(
+            [mock.call("否", exact=True), mock.call("确认发布", exact=True)],
+            modal.get_by_text.call_args_list,
+        )
+        self.assertEqual([mock.call.no.click(), mock.call.confirm.click()], controls.mock_calls)
+
     def test_locks_refuse_a_concurrent_owner_and_release(self):
         with tempfile.TemporaryDirectory() as directory:
             lockfile = Path(directory) / "sync.lock"
@@ -545,6 +570,86 @@ class ChapterParserTests(unittest.TestCase):
                         self.fail("两次锁定不应同时成功")
             with fanqie_sync.exclusive_lock(lockfile):
                 self.assertTrue(lockfile.is_file())
+
+    def test_page_batch_stops_dispatch_before_a_failed_tab_closes(self):
+        both_started = Barrier(2, timeout=3)
+        failed_tab_closing = Event()
+        other_tab_closed = Event()
+        started = []
+        completed = []
+
+        @contextmanager
+        def open_mock_page(endpoint):
+            try:
+                yield object(), mock.Mock()
+            except fanqie_sync.SyncError:
+                failed_tab_closing.set()
+                self.assertTrue(other_tab_closed.wait(3))
+                raise
+            else:
+                other_tab_closed.set()
+
+        def edit(page, config, chapter):
+            started.append(chapter)
+            if chapter in (1, 2):
+                both_started.wait()
+            if chapter == 1:
+                raise fanqie_sync.SyncError("服务暂停")
+            if chapter == 2:
+                self.assertTrue(failed_tab_closing.wait(3))
+            completed.append(chapter)
+
+        with (mock.patch.object(fanqie_sync, "worker_browser_page", side_effect=open_mock_page),
+              self.assertRaisesRegex(fanqie_sync.SyncError, "服务暂停")):
+            fanqie_sync.run_page_jobs(None, {"_worker_endpoint": "local"}, [1, 2, 3, 4], 2, edit)
+        self.assertCountEqual(started, [1, 2])
+        self.assertEqual(completed, [2])
+
+    def test_known_editor_id_can_open_its_own_page_without_a_popup(self):
+        page = mock.Mock(url="https://fanqienovel.com/main/writer/chapter-manage/100?type=1")
+        row = mock.Mock()
+        row.locator.return_value.count.return_value = 0
+        config = {"book_id": "100"}
+        chapter = fanqie_sync.parse_chapters("第3章 测试\n正文")[3]
+        with (
+            mock.patch.object(fanqie_sync, "find_chapter_row", return_value=(row, "第3章 测试 已发布")),
+            mock.patch.object(fanqie_sync, "goto_page") as goto,
+            mock.patch.object(fanqie_sync, "editor_item_id", return_value="501"),
+            mock.patch.object(fanqie_sync, "dismiss_guides"),
+            mock.patch.object(fanqie_sync, "click_open_editor") as click,
+        ):
+            self.assertIs(page, fanqie_sync.open_existing_editor(
+                page, config, chapter, restore_draft=False, expected_item_id="501",
+            ))
+        goto.assert_called_once_with(page, "https://fanqienovel.com/main/writer/100/publish/501?enter_from=modifychapter")
+        click.assert_not_called()
+
+    def test_known_draft_opens_by_catalog_id_and_checks_serial(self):
+        page = mock.Mock()
+        config = {"book_id": "100"}
+        chapter = fanqie_sync.parse_chapters("第77章 示例\n正文")[77]
+        with (
+            mock.patch.object(fanqie_sync, "find_chapter_row") as lookup,
+            mock.patch.object(fanqie_sync, "goto_page") as goto,
+            mock.patch.object(fanqie_sync, "editor_item_id", return_value="501"),
+            mock.patch.object(fanqie_sync, "dismiss_guides"),
+            mock.patch.object(
+                fanqie_sync, "wait_for_editor_serial",
+                side_effect=[None, fanqie_sync.SyncError("编辑器未显示正确章号")],
+            ) as wait_serial,
+            mock.patch.object(fanqie_sync, "continue_latest_draft") as restore,
+        ):
+            self.assertIs(page, fanqie_sync.open_existing_editor(
+                page, config, chapter, "2", restore_draft=False, expected_item_id="501",
+            ))
+            with self.assertRaisesRegex(fanqie_sync.SyncError, "未显示正确章号"):
+                fanqie_sync.open_existing_editor(page, config, chapter, "2", expected_item_id="501")
+        goto.assert_has_calls([
+            mock.call(page, "https://fanqienovel.com/main/writer/100/publish/501/?enter_from=modifydraft")
+        ] * 2)
+        wait_serial.assert_has_calls([mock.call(page, chapter)] * 2)
+        lookup.assert_not_called()
+        restore.assert_not_called()
 
     def test_atomic_json_roundtrip(self):
         with tempfile.TemporaryDirectory() as directory:
