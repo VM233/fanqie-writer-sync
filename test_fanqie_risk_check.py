@@ -123,6 +123,16 @@ class RiskBrowserTests(unittest.TestCase):
             self.engine.check(self.chapter)
         create.assert_not_called()
 
+    def test_published_spelling_only_falls_back_to_manuscript_audit(self):
+        temporary = browser.make_temp_chapter(self.chapter)
+        with (patch.object(self.engine, "open_matching_editor", side_effect=[True, False]),
+              patch.object(self.engine, "open_temporary_editor", return_value=temporary) as create,
+              patch.object(browser, "detect_in_editor", side_effect=[browser.PublishedRiskUnavailable(),
+                            browser.decode_audit(reply([]))])):
+            result = self.engine.check(self.chapter)
+        create.assert_called_once_with(self.chapter)
+        self.assertIn("已发布编辑页仅提供智能纠错", result["via"])
+
     def test_cleanup_needs_exact_item_id_title_and_unnumbered_draft(self):
         temp = browser.make_temp_chapter(self.chapter)
         record = {"title": temp.title, "item_id": "501", "hash": temp.digest}

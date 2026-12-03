@@ -216,7 +216,16 @@ def save_json(path: Path, data: Any) -> None:
     temporary.write_text(
         json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
-    temporary.replace(path)
+    # A Windows reader can briefly block replacement after the write succeeds.
+    retry_intervals = (0.05, 0.10, 0.20, 0.40, 0.80)
+    for attempt in range(len(retry_intervals) + 1):
+        try:
+            temporary.replace(path)
+            return
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32) or attempt == len(retry_intervals):
+                raise
+            time.sleep(retry_intervals[attempt])
 
 
 def find_config() -> Path:

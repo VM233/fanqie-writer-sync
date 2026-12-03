@@ -552,6 +552,41 @@ class ChapterParserTests(unittest.TestCase):
             fanqie_sync.save_json(path, {"中文": True})
             self.assertEqual({"中文": True}, fanqie_sync.load_json(path, {}))
 
+    def test_atomic_json_retries_windows_replace_denial(self):
+        denied = PermissionError("file is in use")
+        denied.winerror = 5
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            fanqie_sync.save_json(path, {"previous": True})
+            real_replace = Path.replace
+
+            with mock.patch.object(Path, "replace", autospec=True) as replace:
+                def brief_denial(source, target):
+                    if replace.call_count == 1:
+                        raise denied
+                    return real_replace(source, target)
+
+                replace.side_effect = brief_denial
+                with mock.patch.object(fanqie_sync.time, "sleep") as sleep:
+                    fanqie_sync.save_json(path, {"current": True})
+                    sleep.assert_called_once_with(0.05)
+                self.assertEqual(2, replace.call_count)
+            self.assertEqual({"current": True}, fanqie_sync.load_json(path, {}))
+
+    def test_atomic_json_keeps_previous_version_after_persistent_denial(self):
+        denied = PermissionError("file is in use")
+        denied.winerror = 32
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            fanqie_sync.save_json(path, {"previous": True})
+            with mock.patch.object(Path, "replace", side_effect=denied) as replace:
+                with mock.patch.object(fanqie_sync.time, "sleep") as sleep:
+                    with self.assertRaises(PermissionError):
+                        fanqie_sync.save_json(path, {"current": True})
+                self.assertEqual(6, replace.call_count)
+                self.assertEqual(5, sleep.call_count)
+            self.assertEqual({"previous": True}, fanqie_sync.load_json(path, {}))
+
     def test_deleted_change_can_be_rendered_without_git_previous(self):
         previous = fanqie_sync.Chapter(3, "旧章", "", 0, 0, "abc")
         change = fanqie_sync.Change("deleted", 3, None, previous, "last-successful-sync")

@@ -31,6 +31,10 @@ class ChapterQuotaExhausted(ChapterScanError):
     """The editor explicitly reports a chapter-specific limit."""
 
 
+class PublishedRiskUnavailable(ChapterScanError):
+    """This published editor exposes only the spelling checker."""
+
+
 def writer_post(response: Any, path: str) -> bool:
     address = urllib.parse.urlsplit(response.url)
     return (address.scheme, address.hostname, address.path.rstrip("/"), response.request.method) == (
@@ -83,8 +87,16 @@ def find_confirm_dialog(page: Any, title: str) -> Any:
 
 def open_risk_panel(page: Any) -> Any:
     panel = page.locator(".serial-ai-item-typo.serial-ai-item-active")
+    menu = page.locator(".serial-ai-nav-item-title")
+    risk = menu.filter(has_text=re.compile(r"^风险提示$"))
+    source = urllib.parse.parse_qs(urllib.parse.urlsplit(page.url).query)
+    if ("modifychapter" in source.get("enter_from", [])
+            and menu.filter(has_text=re.compile(r"^错别字$")).first.is_visible()
+            and not risk.first.is_visible()
+            and not panel.locator(".typo-title-review").first.is_visible()):
+        raise PublishedRiskUnavailable("已发布编辑页仅提供智能纠错。")
     if not panel.is_visible():
-        page.locator(".serial-ai-nav-item-title").filter(has_text=re.compile(r"^风险提示$")).click(timeout=10_000)
+        risk.click(timeout=10_000)
     panel.locator(".typo-title-review").click(timeout=10_000)
     return panel
 
@@ -169,6 +181,8 @@ class RiskBrowser:
                 return {**detect_in_editor(self.page, self.config, chapter), "via": source}
             except ChapterQuotaExhausted:
                 reason = "匹配的后台章节检测次数已用完"
+            except PublishedRiskUnavailable:
+                reason = "已发布编辑页仅提供智能纠错"
 
         temporary = self.open_temporary_editor(chapter)
         try:
